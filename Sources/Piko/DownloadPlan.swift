@@ -73,7 +73,7 @@ enum DownloadPlan {
         }
         let expectedPath =
             RemotePath.appending(file.name, to: file.parentPath)
-        guard Data(file.path.utf8) == Data(expectedPath.utf8) else {
+        guard RemotePath.identical(file.path, expectedPath) else {
             throw BackendError.invalidPath(file.path)
         }
     }

@@ -833,7 +833,7 @@ struct SwiftUploadBackendTests {
         #expect(await device.storedData(named: "blocked.bin") == nil)
         #expect(model.transfers.results.contains {
             if case .failed(let message) = $0.outcome {
-                message.contains(String(format: "0x%04x", code))
+                message.contains(String(format: "0x%04X", code))
             } else { false }
         })
         #expect(model.canUpload == (code == 0x200F))

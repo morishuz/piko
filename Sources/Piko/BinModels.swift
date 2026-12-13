@@ -46,7 +46,8 @@ enum BinError: LocalizedError, Equatable {
         case .preparationSessionChanged: "The connection was interrupted, so nothing was moved. Select the item and try again."
         case .deletionUncertain: "Piko couldn't confirm the deletion. Reconnect and check the Bin before continuing."
         case .uncertain: "Piko couldn't confirm the move. Reconnect and check the Bin before continuing."
-        case .conflict(let path): "“\((path as NSString).lastPathComponent)” is already in \(Notice.folder((path as NSString).deletingLastPathComponent)), so it wasn't restored. Move or rename the existing item, then try again."
+        case .conflict(let path):
+            "“\((path as NSString).lastPathComponent)” already exists in \(Notice.folder((path as NSString).deletingLastPathComponent)). Move or rename it, then try again."
         }
     }
 }
@@ -62,6 +63,8 @@ enum BinLayout {
     /// Files Piko keeps in the Bin's top folder that are not binned items.
     static func isHousekeeping(_ name: String) -> Bool { name == markerName || name == noMediaName }
     static let metadataName = "Restore.json"
+    static let notesName = "Restore-info.txt"
+    static let moveCheckName = "Move-check.txt"
     static let payloadName = "Files"
     static func isCandidateRoot(_ path: String) -> Bool {
         guard (path as NSString).deletingLastPathComponent == "/" else { return false }
@@ -159,10 +162,7 @@ struct BinListing: Sendable {
     let entries: [MTPFile]
     let items: [Item]
     var files: [MTPFile] {
-        items.map(\.file).sorted {
-            if $0.isFolder != $1.isFolder { return $0.isFolder }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        items.map(\.file).sorted(by: MTPFile.browserOrder)
     }
     var retainedEntryCount: Int { entries.count - items.filter { $0.originalPath != nil }.count }
     func item(for file: MTPFile) -> Item? { items.first { $0.file == file } }

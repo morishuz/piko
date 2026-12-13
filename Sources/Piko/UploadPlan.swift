@@ -199,7 +199,7 @@ enum UploadPlan {
                 throw UploadError.unsupportedItem(components.joined(separator: "/"))
             }
             // Finder metadata is not useful on the device; report the exclusion.
-            if source.lastPathComponent == ".DS_Store" {
+            if UploadPlan.isFinderMetadata(source.lastPathComponent) {
                 items.append(
                     UploadPlanItem(
                         source: source, components: components, kind: .excluded("Finder metadata"),
@@ -254,4 +254,9 @@ final class PlanningCancellation: @unchecked Sendable {
         defer { lock.unlock() }
         return value
     }
+}
+
+extension UploadPlan {
+    /// Finder's folder settings mean nothing on a device, so they are left out.
+    static func isFinderMetadata(_ name: String) -> Bool { name == ".DS_Store" }
 }

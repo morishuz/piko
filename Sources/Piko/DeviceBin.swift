@@ -213,7 +213,7 @@ actor DeviceBin {
             RemotePath.collisionKey($0.name) == RemotePath.collisionKey(name)
         }
         if existing.count == 1, let folder = existing.first, folder.isFolder,
-            Data(folder.name.utf8) == Data(name.utf8) { return true }
+            RemotePath.identical(folder.name, name) { return true }
         guard existing.isEmpty else { throw BinError.conflict(RemotePath.appending(name, to: parent)) }
         return false
     }
@@ -237,7 +237,7 @@ actor DeviceBin {
         // Unlike shared parent folders, never adopt an existing entry folder.
         guard case .created = try await backend.createUploadDirectory(
             storageID: storageID, parent: root, name: record.entryName) else {
-            throw BinError.conflict(record.entryName)
+            throw BinError.conflict(RemotePath.appending(record.entryName, to: root))
         }
         let entryPath = RemotePath.appending(record.entryName, to: root)
         try await ensureDirectory(storageID, entryPath, BinLayout.payloadName)
@@ -258,13 +258,13 @@ actor DeviceBin {
         Empty Files means preparation was interrupted, or the item was restored/moved manually.
         Piko never automatically empties this bin.
         """
-        try await putVerified(Data(note.utf8), name: "Restore-info.txt",
+        try await putVerified(Data(note.utf8), name: BinLayout.notesName,
             storageID: storageID, directory: entryPath)
         // Exercise both directions, once per connection, with our own tiny file before touching the selection.
         let session = "\(storageID)/\(file.sessionID?.uuidString ?? "")"
         if !movesProven.contains(session) {
             let probe = try await putVerified(Data("Piko move compatibility check. Safe to remove manually.\n".utf8),
-                name: "Move-check.txt", storageID: storageID, directory: entryPath)
+                name: BinLayout.moveCheckName, storageID: storageID, directory: entryPath)
             let movedProbe = try await backend.move(storageID: storageID, file: probe, to: payload)
             let returnedProbe = try await backend.move(storageID: storageID, file: movedProbe, to: entryPath)
             // A recovered probe may belong to a new session. Leave user data
@@ -306,7 +306,7 @@ actor DeviceBin {
         guard entry.isFolder, roots.contains(entry.parentPath),
             entry.path == RemotePath.appending(entry.name, to: entry.parentPath) else { throw BinError.invalidEntry }
         let children = try await entries(storageID, entry.path)
-        let notes: Set<String> = [BinLayout.metadataName, "Restore-info.txt", "Move-check.txt"]
+        let notes: Set<String> = [BinLayout.metadataName, BinLayout.notesName, BinLayout.moveCheckName]
         guard children.allSatisfy({ $0.isFolder ? $0.name == BinLayout.payloadName : notes.contains($0.name) }) else {
             throw BinError.invalidEntry
         }
@@ -321,7 +321,7 @@ actor DeviceBin {
         let payload = try await entries(storageID, RemotePath.appending(BinLayout.payloadName, to: entry.path))
         guard !payload.isEmpty else { return (record, nil) }
         guard payload.count == 1, let file = payload.first,
-            Data(file.name.utf8) == Data(record.originalName.utf8),
+            RemotePath.identical(file.name, record.originalName),
             file.isFolder == record.isFolder, file.size == record.size else { throw BinError.invalidEntry }
         return (record, file)
     }
@@ -340,7 +340,7 @@ actor DeviceBin {
         // An empty file has nothing worth reading back.
         let temporary = try? temporaryDirectory()
         guard let temporary else { return }
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        defer { TemporaryFolders.shared.remove(temporary) }
         let local = temporary.appendingPathComponent(BinLayout.noMediaName)
         guard (try? Data().write(to: local)) != nil else { return }
         _ = try? await backend.upload(storageID: storageID, source: local, to: root, progress: { _ in })
@@ -349,12 +349,12 @@ actor DeviceBin {
     @discardableResult
     private func putVerified(_ data: Data, name: String, storageID: UInt32, directory: String) async throws -> MTPFile {
         let temporary = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        defer { TemporaryFolders.shared.remove(temporary) }
         let local = temporary.appendingPathComponent(name)
         try data.write(to: local, options: .atomic)
         let outcome = try await backend.upload(storageID: storageID, source: local, to: directory, progress: { _ in })
-        if case .skippedExisting = outcome { throw BinError.conflict(directory + "/" + name) }
-        let matches = try await entries(storageID, directory).filter { Data($0.name.utf8) == Data(name.utf8) }
+        if case .skippedExisting = outcome { throw BinError.conflict(RemotePath.appending(name, to: directory)) }
+        let matches = try await entries(storageID, directory).filter { RemotePath.identical($0.name, name) }
         guard matches.count == 1, let file = matches.first, !file.isFolder,
             file.size == Int64(data.count), try await readSmall(storageID, file) == data else {
             throw BinError.invalidEntry
@@ -365,19 +365,14 @@ actor DeviceBin {
     private func readSmall(_ storageID: UInt32, _ file: MTPFile) async throws -> Data {
         guard !file.isFolder, file.size >= 0, file.size <= 64 * 1024 else { throw BinError.invalidEntry }
         let temporary = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        defer { TemporaryFolders.shared.remove(temporary) }
         try await backend.download(storageID: storageID, files: [file], to: temporary, progress: { _ in })
         let data = try Data(contentsOf: temporary.appendingPathComponent(file.name))
         guard data.count == file.size else { throw BinError.invalidEntry }
         return data
     }
 
-    private func temporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("piko-bin-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700])
-        return url
-    }
+    private func temporaryDirectory() throws -> URL { try TemporaryFolders.shared.make(.bin) }
 }
 
 extension MTPBinBackend {

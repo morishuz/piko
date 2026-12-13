@@ -95,14 +95,12 @@ final class DeviceBrowserModel: ObservableObject {
     }
     var canEmptyBin: Bool { isViewingBin && canDeletePermanently && binListing?.entries.isEmpty == false }
     func originalLocation(for file: MTPFile) -> String? { binListing?.item(for: file)?.originalPath }
-    var canUseBin: Bool {
-        !isQuitting && isConnected && !isTransferring && !isLoadingDirectory && !uploadNeedsReconnect
-            && binCapabilityAvailable
-    }
-    var canOpenBin: Bool {
-        !isQuitting && isConnected && !isTransferring && !isLoadingDirectory && !uploadNeedsReconnect
-            && binExists == true && !isViewingBin
-    }
+    /// Connected and not already doing something.
+    private var isIdle: Bool { !isQuitting && isConnected && !isTransferring && !isLoadingDirectory }
+    /// Idle, and no earlier write left an outcome that needs a reconnect first.
+    private var canWrite: Bool { isIdle && !uploadNeedsReconnect }
+    var canUseBin: Bool { canWrite && binCapabilityAvailable }
+    var canOpenBin: Bool { canWrite && binExists == true && !isViewingBin }
     var canDropIntoBin: Bool { canUseBin && !isBrowsingBin }
     var binHelp: String {
         if isViewingBin { return "You are viewing the Bin" }
@@ -122,9 +120,7 @@ final class DeviceBrowserModel: ObservableObject {
         if isTransferring || isLoadingDirectory || isQuitting { return "Wait for the current operation to finish" }
         return "Upload files or folders to the current folder"
     }
-    var canDeletePermanently: Bool {
-        !isQuitting && isConnected && !isTransferring && !isLoadingDirectory && !uploadNeedsReconnect && binExists == true && binDeletionAvailable
-    }
+    var canDeletePermanently: Bool { canWrite && binExists == true && binDeletionAvailable }
     func canDelete(_ items: [MTPFile]) -> Bool {
         guard !items.isEmpty, Set(files).isSuperset(of: items) else { return false }
         if isBrowsingBin {
@@ -164,14 +160,9 @@ final class DeviceBrowserModel: ObservableObject {
     let client: any MTPBackend
     let transfers: TransferCoordinator
     let thumbnails: PhotoThumbnailStore
-    var canDownload: Bool {
-        !isQuitting && isConnected && selectedStorageID != nil && !selectedFiles.isEmpty
-            && !isTransferring && !isLoadingDirectory
-    }
+    var canDownload: Bool { isIdle && selectedStorageID != nil && !selectedFiles.isEmpty }
     var canUpload: Bool {
-        !isQuitting && isConnected && !isTransferring && !isLoadingDirectory && !uploadNeedsReconnect
-            && uploadCapabilityAvailable && !isBrowsingBin
-            && selectedStorage?.info.accessCapability == 0
+        canWrite && uploadCapabilityAvailable && !isBrowsingBin && selectedStorage?.info.accessCapability == 0
     }
     private var loadGeneration = 0 {
         didSet { thumbnails.scheduleVisible([], enabled: false) }
@@ -239,21 +230,20 @@ final class DeviceBrowserModel: ObservableObject {
         let snapshot = missingThumbnailFiles(selection)
         guard !snapshot.isEmpty, let storageID = selectedStorageID else { return }
         let generation = sessionGeneration
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("piko-thumbnails-" + UUID().uuidString)
+        var directory: URL?
         isTransferring = true
         isGeneratingThumbnails = true
         operationError = nil
         defer {
-            TemporaryFolders.shared.remove(directory)
+            if let directory { TemporaryFolders.shared.remove(directory) }
             isGeneratingThumbnails = false
             isTransferring = false
         }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                attributes: [.posixPermissions: 0o700])
-            TemporaryFolders.shared.register(directory)
+            let output = try TemporaryFolders.shared.make(.thumbnails)
+            directory = output
             try await transfers.run(backend: client, storageID: storageID, files: snapshot,
-                destination: directory, consumeDownload: { [weak self] url, file in
+                destination: output, consumeDownload: { [weak self] url, file in
                     defer { try? FileManager.default.removeItem(at: url) }
                     let image = await Task.detached(priority: .utility) { ThumbnailDecoder.decodeOriginal(url) }.value
                     guard let self, self.sessionGeneration == generation, !self.isQuitting else { throw CancellationError() }
@@ -317,9 +307,7 @@ final class DeviceBrowserModel: ObservableObject {
         connectionRetryPending = false
         state = .connecting
         browsingIssue = nil
-        files = []
-        selectedFileIDs.removeAll()
-        selectionAnchorID = nil
+        clearListing()
         operationError = nil
         let started = DiagnosticLog.start()
         if let device = discoveredDevice {
@@ -358,21 +346,11 @@ final class DeviceBrowserModel: ObservableObject {
             // healthy session if its initial root cannot be read, so Retry opens fresh.
             _ = try? await client.disconnect()
             guard session == sessionGeneration else { return }
-            isLoadingDirectory = false
-            selectedStorageID = nil
+            forgetSession()
             let cancelled = error is CancellationError
             state = cancelled ? .disconnected : .failed(error.localizedDescription)
             operationError = cancelled ? nil : error.localizedDescription
             connectionRetryPending = !cancelled
-            storages = []
-            storageWriteCapabilities = [:]
-            binReadiness = [:]
-            files = []
-            binListing = nil
-            binDeletionAvailable = false
-            binExists = nil
-            binCapabilityAvailable = false
-            uploadCapabilityAvailable = false
         }
     }
 
@@ -441,17 +419,11 @@ final class DeviceBrowserModel: ObservableObject {
         // Invalidate the old storage's handles synchronously, before the new
         // listing task gets a turn or a user can request a download.
         loadGeneration += 1
-        files = []
-        binListing = nil
-        selectedFileIDs.removeAll()
-        selectionAnchorID = nil
+        clearListing()
+        clearCapabilities()
         currentPath = "/"
         isLoadingDirectory = false
         selectedStorageID = id
-        binDeletionAvailable = false
-        binExists = nil
-        binCapabilityAvailable = false
-        uploadCapabilityAvailable = false
         let session = sessionGeneration
         Task {
             let available = await supportsUpload(to: id)
@@ -598,22 +570,16 @@ final class DeviceBrowserModel: ObservableObject {
                 destination: destination, conflicts: conflicts,
                 diagnosticTransferID: transferID)
             let summary = transfers.summary
-            diagnostics?.record(
-                .download, since: started, failure: summary.downloadFailure,
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: summary.downloadFailure, transferID: transferID)
             transferConfirmation = summary.requiresAttention(wasCancelled: transfers.stopRequested)
                 ? summary.downloadMessage(destination: destination) : nil
         } catch is CancellationError {
-            diagnostics?.record(
-                .download, since: started, failure: .cancelled,
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .cancelled, transferID: transferID)
             let summary = transfers.summary
             transferConfirmation = summary.requiresAttention(wasCancelled: true)
                 ? summary.downloadMessage(destination: destination) : nil
         } catch let error as BackendSessionError {
-            diagnostics?.record(
-                .download, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .classify(error), transferID: transferID)
             let summary = transfers.summary
             transferConfirmation = transfers.cancellationRequested && !summary.requiresAttention(wasCancelled: true)
                 ? nil : summary.downloadMessage(destination: destination, interrupted: true)
@@ -622,9 +588,7 @@ final class DeviceBrowserModel: ObservableObject {
                 relatedTransferID: transferID)
             return
         } catch {
-            diagnostics?.record(
-                .download, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .classify(error), transferID: transferID)
             operationError = error.localizedDescription
         }
     }
@@ -641,12 +605,7 @@ final class DeviceBrowserModel: ObservableObject {
         let parent = promisedURL.deletingLastPathComponent()
         let destination = try DownloadDestination(parent)
         let finalURL = destination.root.appendingPathComponent(promisedURL.lastPathComponent)
-        let staging = destination.root.appendingPathComponent(
-            ".piko-promise-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: staging, withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700])
-        TemporaryFolders.shared.register(staging)
+        let staging = try TemporaryFolders.shared.make(.promise, in: destination.root)
         defer { TemporaryFolders.shared.remove(staging) }
 
         isTransferring = true
@@ -687,25 +646,19 @@ final class DeviceBrowserModel: ObservableObject {
                 .download, since: started, transferID: transferID,
                 transferDirection: .download)
         } catch is CancellationError {
-            diagnostics?.record(
-                .download, since: started, failure: .cancelled,
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .cancelled, transferID: transferID)
             // An expected stop must not present a Piko error dialog or
             // block browsing. The Finder delegate translates this at its boundary.
             throw CancellationError()
         } catch let error as BackendSessionError {
-            diagnostics?.record(
-                .download, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .classify(error), transferID: transferID)
             await recoverSession(
                 after: error, preferredStorageID: storageID,
                 preferredPath: currentPath, presentError: false,
                 relatedTransferID: transferID)
             throw error
         } catch {
-            diagnostics?.record(
-                .download, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .download)
+            recordTransfer(.download, since: started, failure: .classify(error), transferID: transferID)
             operationError = "The dragged items couldn't be downloaded.\n\n\(error.localizedDescription)"
             throw error
         }
@@ -745,22 +698,22 @@ final class DeviceBrowserModel: ObservableObject {
         switch action {
         case .trash:
             verb = "Move to Bin"
-            alert.messageText = "Move \(snapshot.count) items to Bin?"
+            alert.messageText = "Move \(Notice.count(snapshot.count, "item")) to the Bin?"
             alert.informativeText = "They go to the Piko Bin on this device and still take up space until you empty it. You can restore them later."
         case .restore:
             verb = "Restore"
-            alert.messageText = "Restore \(snapshot.count) items?"
+            alert.messageText = "Restore \(Notice.count(snapshot.count, "item"))?"
             alert.informativeText = "They go back to where they were. If something with the same name is already there, that item isn't restored.\n\n"
                 + snapshot.prefix(8).compactMap { originalLocation(for: $0) }.joined(separator: "\n")
         case .delete:
             verb = emptying ? "Empty Bin Permanently" : "Delete Permanently"
             alert.alertStyle = .warning
-            alert.messageText = emptying ? "Empty the Bin?" : "Permanently delete \(snapshot.count) items?"
+            alert.messageText = emptying ? "Empty the Bin?" : "Permanently delete \(Notice.count(snapshot.count, "item"))?"
             alert.informativeText = "This deletes them from the device, including everything inside folders. You can't undo this.\n\n"
                 + snapshot.prefix(8).map { item in
                     emptying ? (binListing?.items.first { $0.entry == item }?.file.name ?? "Retained recovery notes") : item.name
                 }.joined(separator: "\n")
-                + (snapshot.count > 8 ? "\n…and \(snapshot.count - 8) more items" : "")
+                + (snapshot.count > 8 ? "\n…and \(snapshot.count - 8) more" : "")
         }
         alert.addButton(withTitle: verb)
         alert.addButton(withTitle: "Cancel")
@@ -779,13 +732,13 @@ final class DeviceBrowserModel: ObservableObject {
     func performBinAction(files snapshot: [MTPFile], action: BinAction, emptying: Bool = false) async {
         guard action == .delete ? canDeletePermanently : canUseBin,
             let storageID = selectedStorageID, let deviceBin, !snapshot.isEmpty else { return }
-        binContentsEpoch += 1
         if emptying {
             guard action == .delete, canEmptyBin, snapshot == binListing?.entries else { return }
         } else {
             guard Set(files).isSuperset(of: snapshot) else { return }
             if action == .restore { guard canRestoreSelection(snapshot) else { return } }
         }
+        binContentsEpoch += 1
         let listing = binListing
         let directory = currentPath
         isTransferring = true
@@ -933,24 +886,18 @@ final class DeviceBrowserModel: ObservableObject {
             let summary = transfers.summary
             shouldReloadDirectory = summary.cancelled.isEmpty
             uploadNeedsReconnect = !summary.uncertain.isEmpty
-            diagnostics?.record(
-                .upload, since: started, failure: summary.uploadFailure,
-                transferID: transferID, transferDirection: .upload)
+            recordTransfer(.upload, since: started, failure: summary.uploadFailure, transferID: transferID)
             transferConfirmation = summary.requiresAttention(wasCancelled: transfers.stopRequested)
                 ? summary.uploadMessage(directory: directory) : nil
         } catch is CancellationError {
             shouldReloadDirectory = false
-            diagnostics?.record(
-                .upload, since: started, failure: .cancelled,
-                transferID: transferID, transferDirection: .upload)
+            recordTransfer(.upload, since: started, failure: .cancelled, transferID: transferID)
             let summary = transfers.summary
             uploadNeedsReconnect = !summary.uncertain.isEmpty
             transferConfirmation = summary.requiresAttention(wasCancelled: true)
                 ? summary.uploadMessage(directory: directory, stop: .cancelled) : nil
         } catch let error as BackendSessionError {
-            diagnostics?.record(
-                .upload, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .upload)
+            recordTransfer(.upload, since: started, failure: .classify(error), transferID: transferID)
             let summary = transfers.summary
             uploadNeedsReconnect = !summary.uncertain.isEmpty
             transferConfirmation = transfers.cancellationRequested && !summary.requiresAttention(wasCancelled: true)
@@ -962,9 +909,7 @@ final class DeviceBrowserModel: ObservableObject {
                 relatedTransferID: transferID)
             return
         } catch {
-            diagnostics?.record(
-                .upload, since: started, failure: .classify(error),
-                transferID: transferID, transferDirection: .upload)
+            recordTransfer(.upload, since: started, failure: .classify(error), transferID: transferID)
             operationError = error.localizedDescription
         }
         isTransferring = false
@@ -1057,6 +1002,7 @@ final class DeviceBrowserModel: ObservableObject {
                     let known = binReadiness[storageID]
                     binReadiness[storageID] = BinReadiness(roots: found.roots,
                         count: found.count ?? (known?.roots == found.roots ? known?.count : nil), ready: true)
+                    countBinsInBackground(session: sessionGeneration)
                 }
             } catch let error as BackendSessionError { throw error }
             catch {
@@ -1075,10 +1021,7 @@ final class DeviceBrowserModel: ObservableObject {
         browserDragID = UUID()
         currentPath = path
         if let binFolderPath, !BinLayout.contains(path, in: binFolderPath) { self.binFolderPath = nil }
-        files = contents.files.sorted {
-            if $0.isFolder != $1.isFolder { return $0.isFolder }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        files = contents.files.sorted(by: MTPFile.browserOrder)
         binListing = contents.bin
         browsingIssue = contents.warning
         state = .connected
@@ -1098,22 +1041,8 @@ final class DeviceBrowserModel: ObservableObject {
         sessionGeneration += 1
         loadGeneration += 1
         state = .reconnectRequired(error.localizedDescription)
-        browsingIssue = nil
-        storages = []
-        storageWriteCapabilities = [:]
-        binReadiness = [:]
-        selectedStorageID = nil
-        files = []
-        binListing = nil
-        currentPath = "/"
-        isLoadingDirectory = false
+        forgetSession()
         isTransferring = false
-        selectedFileIDs.removeAll()
-        selectionAnchorID = nil
-        binDeletionAvailable = false
-        binExists = nil
-        binCapabilityAvailable = false
-        uploadCapabilityAvailable = false
         operationError = presentError ? error.localizedDescription : nil
     }
 
@@ -1161,14 +1090,8 @@ final class DeviceBrowserModel: ObservableObject {
         browsingIssue = nil
         isTransferring = false
         isLoadingDirectory = true
-        files = []
-        binListing = nil
-        selectedFileIDs.removeAll()
-        selectionAnchorID = nil
-        binDeletionAvailable = false
-        binExists = nil
-        binCapabilityAvailable = false
-        uploadCapabilityAvailable = false
+        clearListing()
+        clearCapabilities()
         operationError = nil
         let started = DiagnosticLog.start()
 
@@ -1320,25 +1243,48 @@ final class DeviceBrowserModel: ObservableObject {
         connectionRetryPending = false
         binFolderPath = nil
         uploadNeedsReconnect = false
+        loadGeneration += 1
+        state = .disconnected
+        forgetSession()
+        isTransferring = false
+        operationError = nil
+        transferConfirmation = nil
+    }
+
+    /// Forgets the visible folder and selection; their handles must not be reused.
+    private func clearListing() {
+        files = []
+        binListing = nil
+        selectedFileIDs.removeAll()
+        selectionAnchorID = nil
+    }
+
+    /// Per-storage abilities, worked out again whenever the storage changes.
+    private func clearCapabilities() {
         binDeletionAvailable = false
         binExists = nil
         binCapabilityAvailable = false
         uploadCapabilityAvailable = false
-        loadGeneration += 1
-        state = .disconnected
+    }
+
+    /// Everything learned from a device session. The caller sets the new state.
+    private func forgetSession() {
         browsingIssue = nil
         storages = []
         storageWriteCapabilities = [:]
         binReadiness = [:]
         selectedStorageID = nil
-        files = []
-        binListing = nil
         currentPath = "/"
         isLoadingDirectory = false
-        isTransferring = false
-        selectedFileIDs.removeAll()
-        selectionAnchorID = nil
-        operationError = nil
-        transferConfirmation = nil
+        clearListing()
+        clearCapabilities()
+    }
+
+    private func recordTransfer(
+        _ direction: DiagnosticTransferDirection, since started: UInt64,
+        failure: DiagnosticFailure?, transferID: UInt64?
+    ) {
+        diagnostics?.record(direction == .download ? .download : .upload, since: started, failure: failure,
+            transferID: transferID, transferDirection: direction)
     }
 }

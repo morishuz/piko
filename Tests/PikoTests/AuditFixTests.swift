@@ -366,3 +366,33 @@ struct AuditFixTests {
     #expect(try await bin.count(storageID: 1, roots: roots) == 2)
     #expect(try await bin.contents(storageID: 1).files.count == 2)
 }
+
+@MainActor @Test func binBadgeRecoversWhenADeletionOvertakesTheFirstCount() async throws {
+    let backend = DemoBackend(fileCount: 4, delay: .zero)
+    _ = try await backend.connect()
+    let bin = DeviceBin(backend: backend)
+    _ = try await bin.prepare(storageID: 1)
+    for file in try await backend.contents(storageID: 1, path: "/Demo Files", showHiddenFiles: true)
+        .filter({ !$0.isFolder }).prefix(2) {
+        try await bin.trash(storageID: 1, file: file)
+    }
+    try await backend.disconnect()
+    let model = DeviceBrowserModel(client: backend)
+    await model.connectAndLoad()
+    // Delete at once, before the background count has had a turn.
+    #expect(model.binCount == nil)
+    await model.load(path: "/Demo Files")
+    let last = try #require(model.files.first { !$0.isFolder })
+    await model.performBinAction(files: [last], action: .trash)
+    for _ in 0..<2000 where model.binCount == nil { try await Task.sleep(for: .milliseconds(1)) }
+    #expect(model.binCount == 3)
+}
+
+@Test func confirmationsAndBinFoldersUseTheSharedHelpers() throws {
+    #expect(Notice.count(1, "item") == "1 item" && Notice.count(2, "item") == "2 items")
+    let folder = try TemporaryFolders.shared.make(.bin)
+    defer { TemporaryFolders.shared.remove(folder) }
+    #expect(folder.lastPathComponent.hasPrefix("piko-bin-"))
+    let mode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+    #expect(mode == 0o700)
+}

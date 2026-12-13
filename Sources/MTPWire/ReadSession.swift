@@ -402,10 +402,12 @@ public actor ReadSession {
         try Task.checkCancellation()
     }
 
+    public static let deleteObjectCode: UInt16 = 0x100B
+
     /// Delete exactly one object. Wildcards and format-wide deletion are forbidden.
     public func deleteObject(handle: UInt32) async throws {
         guard handle != 0, handle != UInt32.max else { throw WireError.invalidLength }
-        let result = try await exchange(code: 0x100B, parameters: [handle, 0],
+        let result = try await exchange(code: Self.deleteObjectCode, parameters: [handle, 0],
             needsSession: true, expectsData: false, limit: 0, sink: nil)
         guard result.response.parameters.isEmpty else {
             await invalidate()

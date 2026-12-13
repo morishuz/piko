@@ -43,3 +43,11 @@ struct MTPFile: Identifiable, Hashable, Sendable {
     let id: UInt32
 
 }
+
+extension MTPFile {
+    /// Finder-like order: folders first, then names as people sort them.
+    static func browserOrder(_ a: MTPFile, _ b: MTPFile) -> Bool {
+        if a.isFolder != b.isFolder { return a.isFolder }
+        return a.name.localizedStandardCompare(b.name) == .orderedAscending
+    }
+}

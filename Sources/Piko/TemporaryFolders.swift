@@ -6,9 +6,11 @@ import Foundation
 /// Only folders Piko itself created and recorded are ever removed.
 final class TemporaryFolders: @unchecked Sendable {
     static let shared = TemporaryFolders()
-    private static let prefixes = [
-        ".piko-staging-", ".piko-promise-", "piko-upload-", "piko-device-copy-", "piko-thumbnails-",
-    ]
+    /// Every kind of folder Piko makes. Only these names are ever cleaned up.
+    enum Kind: String, CaseIterable {
+        case staging = ".piko-staging-", promise = ".piko-promise-", upload = "piko-upload-"
+        case deviceCopy = "piko-device-copy-", thumbnails = "piko-thumbnails-", bin = "piko-bin-"
+    }
     private let lock = NSLock()
     private let defaults: UserDefaults
     private let key = "temporaryFolders.v1"
@@ -18,6 +20,15 @@ final class TemporaryFolders: @unchecked Sendable {
     init(defaults: UserDefaults = .standard, process: Int = Int(getpid())) {
         self.defaults = defaults
         self.process = process
+    }
+
+    /// Creates a private, uniquely named folder and records it until `remove`.
+    func make(_ kind: Kind, in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let folder = parent.appendingPathComponent(kind.rawValue + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        register(folder)
+        return folder
     }
 
     func register(_ folder: URL) {
@@ -71,7 +82,9 @@ final class TemporaryFolders: @unchecked Sendable {
     }
 
     private static func isOwnName(_ name: String) -> Bool {
-        prefixes.contains { name.hasPrefix($0) && UUID(uuidString: String(name.dropFirst($0.count))) != nil }
+        Kind.allCases.contains { kind in
+            name.hasPrefix(kind.rawValue) && UUID(uuidString: String(name.dropFirst(kind.rawValue.count))) != nil
+        }
     }
 
     private static func isRunning(_ process: Int) -> Bool {

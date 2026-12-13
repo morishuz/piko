@@ -37,7 +37,10 @@ struct RemoteTransferRequest {
 }
 
 struct RemoteTransferResult: Equatable {
-    enum Outcome: Equatable { case moved, copied, folderCreated, skipped, excluded, failed(String), uncertain(String), cancelled, notAttempted }
+    enum Outcome: Equatable { case moved, copied, folderCreated, skipped, excluded, failed(String), uncertain(String), cancelled, notAttempted
+        /// Left out with its skipped or failed parent folder.
+        case insideSkippedFolder
+    }
     let path: String
     let outcome: Outcome
 }
@@ -227,11 +230,9 @@ final class RemoteTransferCoordinator: ObservableObject {
         if plan.contains(where: { $0.file.isFolder }), !(destination is any MTPFolderUploadBackend) {
             throw UploadError.unsupportedBackend
         }
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("piko-device-copy-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        TemporaryFolders.shared.register(temporary)
+        let temporary = try TemporaryFolders.shared.make(.deviceCopy)
         temporaryDirectory = temporary
-        var blocked: [([String], RemoteTransferResult.Outcome)] = []
+        var blocked: [[String]] = []
         for (index, item) in plan.enumerated() {
             if stopRequested { appendPending(plan[index...].map(\.file.path)); break }
             let file = item.file
@@ -239,8 +240,8 @@ final class RemoteTransferCoordinator: ObservableObject {
             activeCopyPath = file.path
             activeCopySize = file.size
             fileName = file.name
-            if let blocked = blocked.first(where: { item.components.starts(with: $0.0) }) {
-                results.append(RemoteTransferResult(path: file.path, outcome: blocked.1)); continue
+            if blocked.contains(where: { item.components.count > $0.count && item.components.starts(with: $0) }) {
+                results.append(RemoteTransferResult(path: file.path, outcome: .insideSkippedFolder)); continue
             }
             let parent = item.components.dropLast().reduce(request.directory) { RemotePath.appending($1, to: $0) }
             var creatingDirectory = false
@@ -252,7 +253,7 @@ final class RemoteTransferCoordinator: ObservableObject {
                 // this check immediately before creation to catch later races.
                 let current = try await destination.contents(storageID: request.storageID, path: parent, showHiddenFiles: true)
                 if current.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name) }) {
-                    if file.isFolder { blocked.append((item.components, .skipped)) }
+                    if file.isFolder { blocked.append(item.components) }
                     results.append(RemoteTransferResult(path: file.path, outcome: .skipped)); continue
                 }
                 try checkpoint()
@@ -261,12 +262,11 @@ final class RemoteTransferCoordinator: ObservableObject {
                     guard let folderBackend = destination as? any MTPFolderUploadBackend else { throw UploadError.unsupportedBackend }
                     creatingDirectory = true
                     let disposition = try await folderBackend.createUploadDirectory(storageID: request.storageID, parent: parent, name: file.name)
-                    if disposition == .skippedExisting { blocked.append((item.components, .skipped)) }
+                    if disposition == .skippedExisting { blocked.append(item.components) }
                     results.append(RemoteTransferResult(path: file.path, outcome: disposition == .created ? .folderCreated : .skipped))
                 } else {
                     if let limit = await destination.maximumUploadFileSize(for: request.storageID), file.size > limit { throw UploadError.tooLarge }
-                    // Preserve the existing upload metadata exclusion policy.
-                    if file.name == ".DS_Store" {
+                    if UploadPlan.isFinderMetadata(file.name) {
                         results.append(RemoteTransferResult(path: file.path, outcome: .excluded)); continue
                     }
                     let staging = temporary.appendingPathComponent(UUID().uuidString)
@@ -308,7 +308,7 @@ final class RemoteTransferCoordinator: ObservableObject {
                 if uncertainWrite { destinationSessionError = destinationSessionError ?? .reconnectRequired }
                 results.append(RemoteTransferResult(path: file.path,
                     outcome: uncertainWrite ? .uncertain(failure.underlying.localizedDescription) : .failed(failure.underlying.localizedDescription)))
-                if file.isFolder { blocked.append((item.components, .notAttempted)) }
+                if file.isFolder { blocked.append(item.components) }
                 if sourceSessionError != nil || destinationSessionError != nil {
                     appendPending(plan.dropFirst(index + 1).map(\.file.path)); break
                 }

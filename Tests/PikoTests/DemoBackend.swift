@@ -133,7 +133,7 @@ actor DemoBackend: MTPBinBackend, MTPThumbnailBackend {
         let target = try list(storageID: storageID, path: directory, hidden: true)
         guard entries.contains(file) else { throw SwiftBackendError.staleSelection }
         guard !file.isFolder || !BinLayout.contains(directory, in: file.path) else { throw BinError.invalidEntry }
-        guard !target.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name) }) else { throw BinError.conflict(directory) }
+        guard !target.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name) }) else { throw BinError.conflict(RemotePath.appending(file.name, to: directory)) }
         let newPath = RemotePath.appending(file.name, to: directory)
         entries = entries.map { item in
             guard item.id == file.id || file.isFolder && item.path.hasPrefix(file.path + "/") else { return item }

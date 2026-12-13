@@ -208,7 +208,8 @@ final class TransferCoordinator: ObservableObject {
         })
         isPlanning = false
         planningCancellation = nil
-        var blockedSubtrees: [[String]: TransferResult.Outcome] = [:]
+        /// Folders that were skipped or failed: their contents are left out with them.
+        var blockedSubtrees: Set<[String]> = []
         var terminalSessionError: BackendSessionError?
         for (index, item) in items.enumerated() {
             let source = item.source
@@ -224,10 +225,10 @@ final class TransferCoordinator: ObservableObject {
                 results.append(TransferResult(source: source.path, outcome: .notAttempted))
                 continue
             }
-            if let blocked = blockedSubtrees.first(where: {
-                item.components.count > $0.key.count && item.components.starts(with: $0.key)
+            if blockedSubtrees.contains(where: {
+                item.components.count > $0.count && item.components.starts(with: $0)
             }) {
-                results.append(TransferResult(source: source.path, outcome: blocked.value))
+                results.append(TransferResult(source: source.path, outcome: .insideSkippedFolder))
                 continue
             }
             if case .excluded(let reason) = item.kind {
@@ -253,7 +254,7 @@ final class TransferCoordinator: ObservableObject {
                         let conflict = TransferResult.Outcome.uploadConflict(
                             "Something with this name is already there, so this folder wasn't added.")
                         results.append(TransferResult(source: source.path, outcome: conflict))
-                        blockedSubtrees[item.components] = conflict
+                        blockedSubtrees.insert(item.components)
                     } else {
                         let path =
                             RemotePath.appending(source.lastPathComponent, to: destination)
@@ -317,7 +318,7 @@ final class TransferCoordinator: ObservableObject {
                 results.append(TransferResult(source: source.path, outcome: .uploaded(uploaded.path)))
             } catch {
                 isPlanning = false
-                if case .directory = item.kind { blockedSubtrees[item.components] = .notAttempted }
+                if case .directory = item.kind { blockedSubtrees.insert(item.components) }
                 let failure = UploadFailure(error, writeAttempted: writeAttempted)
                 let reportedError = failure.underlying
                 if reportedError is CancellationError && failure.beforeWrite {
@@ -342,7 +343,7 @@ final class TransferCoordinator: ObservableObject {
                         TransferResult(
                             source: source.path,
                             outcome: .uploadUncertain(
-                                "\(reportedError.localizedDescription) A partial or complete file may be on the device. Inspect it before retrying; no transfer was replayed."
+                                "\(reportedError.localizedDescription) Part of the file may be on the device, so check it before trying again."
                             )))
                     stopRequested = true
                 } else {

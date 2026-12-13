@@ -26,7 +26,7 @@ public enum WireError: LocalizedError, Equatable, Sendable {
 extension WireError {
     /// Plain wording for the refusals people actually meet; the code stays
     /// at the end so a report still identifies the exact response.
-    static func responseText(_ code: UInt16) -> String {
+    public static func responseText(_ code: UInt16) -> String {
         let reason: String
         switch code {
         case 0x2005: reason = "The device doesn't support this."

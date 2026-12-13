@@ -23,11 +23,7 @@ struct DownloadDestination {
     }
 
     func makeStagingDirectory() throws -> URL {
-        let staging = root.appendingPathComponent(".piko-staging-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        TemporaryFolders.shared.register(staging)
-        return staging
+        try TemporaryFolders.shared.make(.staging, in: root)
     }
 
     func publish(_ staged: URL, item: DownloadPlanItem, target: URL, conflicts: ConflictPolicy) throws -> URL?

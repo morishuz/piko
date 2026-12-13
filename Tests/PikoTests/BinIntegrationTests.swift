@@ -212,7 +212,9 @@ struct BinIntegrationTests {
         let local = try SwiftUploadTestDirectory()
         let conflicting = try local.file("PHOTO.JPG", data: Data([1, 2, 3]))
         _ = try await backend.upload(storageID: 1, source: conflicting, to: "/", progress: { _ in })
-        await #expect(throws: BinError.conflict("/")) { try await bin.restore(storageID: 1, entry: entry) }
+        await #expect(throws: BinError.conflict("/photo.jpg")) { try await bin.restore(storageID: 1, entry: entry) }
+        #expect(BinError.conflict("/photo.jpg").localizedDescription
+            == "“photo.jpg” already exists in the top folder. Move or rename it, then try again.")
         #expect(try await listing(backend, entry.path + "/Files").map(\.name) == ["photo.jpg"])
         #expect(try await listing(backend, "/").first { $0.name == "PHOTO.JPG" }?.size == 3)
     }

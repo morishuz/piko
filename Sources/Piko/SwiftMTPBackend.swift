@@ -77,7 +77,9 @@ struct ConnectionRecoveryPolicy: Sendable {
 /// an already connected device's session after a failed operation.
 actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBackend, MTPThumbnailBackend {
     nonisolated let capabilities: BackendCapabilities
-    nonisolated let maximumUploadFileSize: Int64? = Int64(UInt32.max) - 13
+    /// The largest file plain MTP can describe; bigger ones need 64-bit operations.
+    private static let ordinarySizeLimit = Int64(UInt32.max) - 13
+    nonisolated let maximumUploadFileSize: Int64? = ordinarySizeLimit
     private let makeTransport: @Sendable () async throws -> any MTPBulkTransport
     private let gate = OperationGate()
     private let diagnostics: DiagnosticLog?
@@ -96,7 +98,6 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     }
     private var connection: ConnectedSession?
     private static let listingLimit = 100_000
-    private static let ordinarySizeLimit = Int64(UInt32.max) - 13
 
     /// Metadata already read from the current session. Folder handles are
     /// revalidated on every use. Entries are reused only for handles the device
@@ -360,7 +361,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     func supportsBinDeletion(storageID: UInt32) async -> Bool {
         guard let connection else { return false }
         return connection.writableStorageIDs.contains(storageID)
-            && connection.operations.contains(0x100B)
+            && connection.operations.contains(ReadSession.deleteObjectCode)
     }
 
     func deleteBinItem(storageID: UInt32, file: MTPFile, within root: String) async throws {
@@ -469,7 +470,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                 storageID: storageID, path: directory, reuse: true)
             guard !target.entries.contains(where: {
                 RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name)
-            }) else { throw BinError.conflict(directory) }
+            }) else { throw BinError.conflict(RemotePath.appending(file.name, to: directory)) }
             let info = try await session.objectInfo(handle: file.id)
             let fresh = try await remoteFile(info, session: session, handle: file.id, storageID: storageID,
                 parent: source.handle, path: file.parentPath, generation: connection.generation)
@@ -478,7 +479,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             }
             try Task.checkCancellation()
             invokedMove = true
-            diagnostics?.record(.moveDetails, operation: 0x1019, phase: .command,
+            diagnostics?.record(.moveDetails, operation: WriteOperation.moveObject.rawValue, phase: .command,
                 sessionID: session.diagnosticSessionID,
                 details: .move(sourcePath: file.path, destinationPath: directory,
                     storageID: storageID, objectHandle: file.id))
@@ -488,7 +489,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             let after = try await resolveDirectory(
                 session: session, generation: connection.generation,
                 storageID: storageID, path: directory, reuse: true)
-            let matches = after.entries.filter { Data($0.name.utf8) == Data(file.name.utf8) }
+            let matches = after.entries.filter { RemotePath.identical($0.name, file.name) }
             guard matches.count == 1, let moved = matches.first,
                 moved.size == file.size, moved.isFolder == file.isFolder else {
                 throw SwiftBackendError.invalidMetadata
@@ -619,7 +620,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         let atDestination = destination.entries.filter { RemotePath.collisionKey($0.name) == key }
         let atSource = source.entries.filter { RemotePath.collisionKey($0.name) == key }
         func matches(_ candidate: MTPFile) -> Bool {
-            Data(candidate.name.utf8) == Data(file.name.utf8)
+            RemotePath.identical(candidate.name, file.name)
                 && candidate.size == file.size && candidate.isFolder == file.isFolder
         }
         if atDestination.count == 1, let moved = atDestination.first, matches(moved), atSource.isEmpty {
@@ -729,10 +730,8 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         do {
             let directory = try await resolveDirectory(session: session, generation: connection.generation,
                 storageID: storageID, path: path, mode: mode, reuse: reuse)
-            let files = directory.entries.filter { showHiddenFiles || !$0.name.hasPrefix(".") }.sorted {
-                if $0.isFolder != $1.isFolder { return $0.isFolder }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
+            let files = directory.entries.filter { showHiddenFiles || !$0.name.hasPrefix(".") }
+                .sorted(by: MTPFile.browserOrder)
             return MTPDirectoryListing(files: files, unavailableCount: directory.unavailableCount)
         } catch {
             if await invalidateIfNeeded(error, session: session) {
@@ -813,12 +812,12 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         let handles: [UInt32]
         do {
             handles = try await session.objectHandles(storageID: storageID, parent: parent)
-            diagnostics?.record(.directoryDetails, operation: 0x1007, response: 0x2001,
+            diagnostics?.record(.directoryDetails, operation: ReadOperation.objectHandles.rawValue, response: 0x2001,
                 sessionID: session.diagnosticSessionID,
                 details: .directory(path: path, storageID: storageID, parentHandle: parent,
                     handles: handles, totalHandles: handles.count))
         } catch {
-            diagnostics?.record(.directoryDetails, operation: 0x1007,
+            diagnostics?.record(.directoryDetails, operation: ReadOperation.objectHandles.rawValue,
                 response: Self.responseCode(error), failure: .classify(error),
                 sessionID: session.diagnosticSessionID,
                 details: .directory(path: path, storageID: storageID, parentHandle: parent,
@@ -851,13 +850,13 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             do {
                 info = try await session.objectInfo(handle: handle)
                 if diagnostics?.recordsDetails == true {
-                    diagnostics?.record(.objectDetails, operation: 0x1008, response: 0x2001,
+                    diagnostics?.record(.objectDetails, operation: ReadOperation.objectInfo.rawValue, response: 0x2001,
                         sessionID: session.diagnosticSessionID,
                         details: .object(directory: path, storageID: storageID, parentHandle: parent,
                             objectHandle: handle, metadata: DiagnosticFileMetadata(info)))
                 }
             } catch {
-                diagnostics?.record(.objectDetails, operation: 0x1008,
+                diagnostics?.record(.objectDetails, operation: ReadOperation.objectInfo.rawValue,
                     response: Self.responseCode(error), failure: .classify(error),
                     sessionID: session.diagnosticSessionID,
                     details: .object(directory: path, storageID: storageID, parentHandle: parent,
@@ -957,47 +956,25 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         var invokedRemoteWrite = false
         var objectMayExist = false
         do {
-            try RemotePath.validate(directory)
             let sourceSize = try LocalFileIO.sourceSize(source)
             let name = source.lastPathComponent
-            try RemotePath.validateName(name)
-            guard name.utf16.count <= 254 else {
-                throw UploadError.rejected("The filename is too long for MTP (maximum 254 UTF-16 units).")
-            }
-            guard let connection, connection.storageIDs.contains(storageID) else {
-                throw BackendSessionError.reconnectRequired
-            }
-            let session = connection.session
-            let generation = connection.generation
-            activeSession = session
-            guard connection.writableStorageIDs.contains(storageID) else { throw UploadError.readOnlyStorage }
-            guard connection.operations.contains(WriteOperation.sendObjectInfo.rawValue),
-                connection.operations.contains(WriteOperation.sendObject.rawValue)
-            else { throw UploadError.unsupportedBackend }
             if let limit = await maximumUploadFileSize(for: storageID), sourceSize > limit {
                 throw UploadError.tooLarge
             }
-
-            let target = try await finishTransaction {
-                try await self.resolveDirectory(session: session, generation: generation,
-                    storageID: storageID, path: directory, reuse: true)
-            }
-            let key = RemotePath.collisionKey(name)
-            guard !target.entries.contains(where: { RemotePath.collisionKey($0.name) == key }) else {
-                return .skippedExisting
-            }
+            guard let target = try await writeTarget(storageID: storageID, directory: directory, name: name,
+                requires: [.sendObjectInfo, .sendObject], session: &activeSession) else { return .skippedExisting }
+            let session = target.session
             try await requireFreeSpace(sourceSize, session: session, storageID: storageID)
             try Task.checkCancellation()
             let reader = try UploadFileReader(source: source, expectedSize: sourceSize)
             // A ranged upload creates an empty object, then fills it.
             let ranged = await supportsUploadCancellation(to: storageID)
             let info = try ObjectInfo.uploadFile(
-                storageID: storageID, parent: target.handle, size: ranged ? 0 : UInt64(sourceSize),
+                storageID: storageID, parent: target.folder.handle, size: ranged ? 0 : UInt64(sourceSize),
                 filename: name, modificationDate: reader.modificationDate)
-            progress(
-                TransferProgress(fileName: name, bytesTransferred: 0, totalBytes: sourceSize))
+            progress(TransferProgress(fileName: name, bytesTransferred: 0, totalBytes: sourceSize))
             invokedRemoteWrite = true
-            forgetMetadata(of: target.handle)
+            forgetMetadata(of: target.folder.handle)
             diagnostics?.record(.uploadStrategy,
                 operation: ranged ? ReadSession.sendPartialObjectCode : WriteOperation.sendObject.rawValue,
                 requestedBytes: ranged ? Int(ReadSession.maximumPartialObjectBytes) : nil)
@@ -1011,7 +988,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                 objectMayExist = true
                 try await RangedUpload.send(session: session, created: created, info: info,
                     size: UInt64(sourceSize), reader: reader,
-                    existingHandles: Set(target.entries.map(\.id)), diagnostics: diagnostics, progress: progress)
+                    existingHandles: Set(target.folder.entries.map(\.id)), diagnostics: diagnostics, progress: progress)
             } else {
                 created = try await session.uploadObject(
                     info: info,
@@ -1023,24 +1000,73 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                 try reader.finish()
             }
             objectMayExist = true
-            let confirmed = try await finishTransaction { try await session.objectInfo(handle: created.handle) }
-            guard confirmed.storageID == storageID,
-                parentMatches(confirmed.parent, expected: target.handle),
-                Data(confirmed.filename.utf8) == Data(name.utf8),
-                !confirmed.isDirectory
-            else { throw SwiftBackendError.invalidMetadata }
+            let confirmed = try await confirmCreated(created.handle, in: target, storageID: storageID,
+                name: name, isDirectory: false)
             let uploaded = try await remoteFile(
                 confirmed, session: session, handle: created.handle, storageID: storageID,
-                parent: target.handle, path: directory, generation: generation)
+                parent: target.folder.handle, path: directory, generation: target.generation)
             guard uploaded.size == sourceSize else { throw SwiftBackendError.invalidMetadata }
             return .uploadedVerified(uploaded)
         } catch {
-            if invokedRemoteWrite { rememberReadOnlyStorage(error, session: activeSession, storageID: storageID) }
-            let failure = await normalizeUploadFailure(
-                error, session: activeSession, objectMayExist: objectMayExist)
-            if !invokedRemoteWrite { throw UploadPreflightFailure(failure) }
-            throw failure
+            throw await writeFailure(error, session: activeSession, storageID: storageID,
+                invokedWrite: invokedRemoteWrite, objectMayExist: objectMayExist)
         }
+    }
+
+    /// What every device write needs: a usable name, the current session and
+    /// a fresh listing of the destination. Nil when the name is already in use.
+    private struct WriteTarget {
+        let session: ReadSession
+        let generation: UUID
+        let folder: ResolvedDirectory
+    }
+
+    private func writeTarget(
+        storageID: UInt32, directory: String, name: String, requires operations: [WriteOperation],
+        session activeSession: inout ReadSession?
+    ) async throws -> WriteTarget? {
+        try RemotePath.validate(directory)
+        try RemotePath.validateName(name)
+        guard name.utf16.count <= 254 else {
+            throw UploadError.rejected("The name “\(name)” is too long for the device. Shorten it and try again.")
+        }
+        guard let connection, connection.storageIDs.contains(storageID) else {
+            throw BackendSessionError.reconnectRequired
+        }
+        activeSession = connection.session
+        guard connection.writableStorageIDs.contains(storageID) else { throw UploadError.readOnlyStorage }
+        guard operations.allSatisfy({ connection.operations.contains($0.rawValue) }) else {
+            throw UploadError.unsupportedBackend
+        }
+        let session = connection.session, generation = connection.generation
+        let folder = try await finishTransaction {
+            try await self.resolveDirectory(session: session, generation: generation,
+                storageID: storageID, path: directory, reuse: true)
+        }
+        let key = RemotePath.collisionKey(name)
+        guard !folder.entries.contains(where: { RemotePath.collisionKey($0.name) == key }) else { return nil }
+        return WriteTarget(session: session, generation: generation, folder: folder)
+    }
+
+    /// Reads back a just-created object and checks it is exactly what was asked for.
+    private func confirmCreated(
+        _ handle: UInt32, in target: WriteTarget, storageID: UInt32, name: String, isDirectory: Bool
+    ) async throws -> ObjectInfo {
+        let session = target.session
+        let info = try await finishTransaction { try await session.objectInfo(handle: handle) }
+        guard info.storageID == storageID, parentMatches(info.parent, expected: target.folder.handle),
+            RemotePath.identical(info.filename, name), info.isDirectory == isDirectory
+        else { throw SwiftBackendError.invalidMetadata }
+        return info
+    }
+
+    /// A failure before the first write cannot have left anything on the device.
+    private func writeFailure(
+        _ error: any Error, session: ReadSession?, storageID: UInt32, invokedWrite: Bool, objectMayExist: Bool
+    ) async -> any Error {
+        if invokedWrite { rememberReadOnlyStorage(error, session: session, storageID: storageID) }
+        let failure = await normalizeUploadFailure(error, session: session, objectMayExist: objectMayExist)
+        return invokedWrite ? failure : UploadPreflightFailure(failure)
     }
 
     func createUploadDirectory(storageID: UInt32, parent: String, name: String) async throws
@@ -1081,47 +1107,19 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         var invokedRemoteWrite = false
         var objectMayExist = false
         do {
-            try RemotePath.validate(parentPath)
-            try RemotePath.validateName(name)
-            guard name.utf16.count <= 254 else {
-                throw UploadError.rejected("The folder name is too long for MTP (maximum 254 UTF-16 units).")
-            }
-            guard let connection, connection.storageIDs.contains(storageID) else {
-                throw BackendSessionError.reconnectRequired
-            }
-            let session = connection.session
-            let generation = connection.generation
-            activeSession = session
-            guard connection.writableStorageIDs.contains(storageID) else { throw UploadError.readOnlyStorage }
-            guard connection.operations.contains(WriteOperation.sendObjectInfo.rawValue) else {
-                throw UploadError.unsupportedBackend
-            }
-
-            let target = try await resolveDirectory(
-                session: session, generation: generation, storageID: storageID, path: parentPath, reuse: true)
-            let key = RemotePath.collisionKey(name)
-            guard !target.entries.contains(where: { RemotePath.collisionKey($0.name) == key }) else {
-                return .skippedExisting
-            }
+            guard let target = try await writeTarget(storageID: storageID, directory: parentPath, name: name,
+                requires: [.sendObjectInfo], session: &activeSession) else { return .skippedExisting }
             try Task.checkCancellation()
-            let info = try ObjectInfo.uploadDirectory(
-                storageID: storageID, parent: target.handle, filename: name)
+            let info = try ObjectInfo.uploadDirectory(storageID: storageID, parent: target.folder.handle, filename: name)
             invokedRemoteWrite = true
-            forgetMetadata(of: target.handle)
-            let created = try await session.createDirectory(info: info)
+            forgetMetadata(of: target.folder.handle)
+            let created = try await target.session.createDirectory(info: info)
             objectMayExist = true
-            let confirmed = try await session.objectInfo(handle: created.handle)
-            guard confirmed.storageID == storageID,
-                parentMatches(confirmed.parent, expected: target.handle),
-                Data(confirmed.filename.utf8) == Data(name.utf8), confirmed.isDirectory
-            else { throw SwiftBackendError.invalidMetadata }
+            _ = try await confirmCreated(created.handle, in: target, storageID: storageID, name: name, isDirectory: true)
             return .created
         } catch {
-            if invokedRemoteWrite { rememberReadOnlyStorage(error, session: activeSession, storageID: storageID) }
-            let failure = await normalizeUploadFailure(
-                error, session: activeSession, objectMayExist: objectMayExist)
-            if !invokedRemoteWrite { throw UploadPreflightFailure(failure) }
-            throw failure
+            throw await writeFailure(error, session: activeSession, storageID: storageID,
+                invokedWrite: invokedRemoteWrite, objectMayExist: objectMayExist)
         }
     }
 
@@ -1173,22 +1171,18 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         actual == expected || (expected == UInt32.max && actual == 0)
     }
 
+    /// Upload-specific refusals; everything else uses the shared wording.
     private func uploadRejection(_ code: UInt16) -> String {
         let reason: String
         switch code {
-        case 0x2007: reason = "The device reported an incomplete transfer."
-        case 0x200C: reason = "The device storage is full."
-        case 0x200E: reason = "The device storage is read-only."
-        case 0x200F: reason = "The device denied this write request."
-        case 0x2015: reason = "The device rejected the file metadata."
-        case 0x2019: reason = "The device is busy."
-        case 0x201A: reason = "The destination folder is not valid."
+        case 0x2007: reason = "The transfer didn't complete."
+        case 0x2015, 0x2023: reason = "The device didn't accept the file's details."
+        case 0x201A: reason = "The destination folder is no longer valid. Refresh and try again."
         case 0x201F: reason = "The device cancelled the transfer."
-        case 0x2023: reason = "The device rejected the MTP dataset."
-        case 0xA809: reason = "The file is too large for this device."
-        default: reason = "The device rejected the upload."
+        case 0xA809: reason = "This file is too large for the device."
+        default: return WireError.responseText(code)
         }
-        return "\(reason) (\(String(format: "0x%04x", code)))"
+        return reason + " (" + String(format: "0x%04X", code) + ")"
     }
 
     func download(
@@ -1242,7 +1236,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                     let ranged = large || connection.operations.contains(ReadSession.getPartialObjectCode)
                     diagnostics?.record(.downloadStrategy,
                         operation: large ? ReadSession.getPartialObject64Code
-                            : ranged ? ReadSession.getPartialObjectCode : 0x1009,
+                            : ranged ? ReadSession.getPartialObjectCode : ReadOperation.getObject.rawValue,
                         requestedBytes: ranged ? Int(ReadSession.maximumPartialObjectBytes) : nil)
                     if file.size == 0 {
                         // Nothing to read, and some devices mishandle a
@@ -1309,9 +1303,10 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         return false
     }
 
-    private func discard(_ current: ReadSession) async {
-        connection = nil
-        try? await current.close()
+    /// Closes a session, and forgets it if it is still the current one.
+    private func discard(_ session: ReadSession) async {
+        if connection?.session === session { connection = nil }
+        try? await session.close()
     }
 
     @discardableResult func disconnect() async throws -> Bool {

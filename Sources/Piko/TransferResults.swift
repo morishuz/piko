@@ -36,6 +36,9 @@ struct TransferResult: Identifiable, Equatable, Sendable {
         case uploadUncertain(String)
         case uploadCancelled(String, requiresInspection: Bool = false)
         case uploadConflict(String)
+        /// Left out because its parent folder was skipped or failed; the
+        /// folder's own result explains why.
+        case insideSkippedFolder
         case createdDirectory(URL)
         case skipped
         case failed(String)
@@ -95,7 +98,7 @@ struct TransferSummary {
             case .uploadUncertain: uncertain.append(result)
             case .uploadCancelled: cancelled.append(result)
             case .uploadConflict: conflicts.append(result)
-            case .createdDirectory: break
+            case .createdDirectory, .insideSkippedFolder: break
             }
         }
     }

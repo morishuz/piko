@@ -107,7 +107,7 @@ actor RelayDevice: MTPBinBackend {
     func move(storageID: UInt32, file: MTPFile, to directory: String) async throws -> MTPFile {
         let current = try contents(storageID: storageID, path: directory, showHiddenFiles: true)
         guard entries[storageID]?.contains(file) == true else { throw SwiftBackendError.staleSelection }
-        if current.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name) }) { throw BinError.conflict(directory) }
+        if current.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name) }) { throw BinError.conflict(RemotePath.appending(file.name, to: directory)) }
         moves += 1; active = true
         defer { active = false }
         if pause == .move { await withCheckedContinuation { pendingMove = $0 } }
@@ -296,7 +296,10 @@ struct RemoteTransferTests {
         #expect(await destination.uploads == 0)
         #expect(await destination.exists("/album/nested.txt") == false)
         #expect(await destination.bytes("/PHOTO.txt") == Data("OLD!!".utf8))
-        #expect(job.results.allSatisfy { $0.outcome == .skipped })
+        // The folder and the file clash; the folder's contents go with it.
+        #expect(job.results.filter { $0.outcome == .skipped }.map { ($0.path as NSString).lastPathComponent } == ["Album", "photo.txt"])
+        #expect(job.results.allSatisfy { $0.outcome == .skipped || $0.outcome == .insideSkippedFolder })
+        #expect(job.resultMessage.contains("2 skipped because the name is already in use"))
         await manager.prepareToQuit()
     }
 
@@ -310,7 +313,7 @@ struct RemoteTransferTests {
         try await finish(job)
 
         #expect(job.results.map(\.outcome) == [
-            .failed(failure.localizedDescription), .notAttempted, .notAttempted, .copied,
+            .failed(failure.localizedDescription), .insideSkippedFolder, .insideSkippedFolder, .copied,
         ])
         #expect(job.destinationSessionError == nil)
         #expect(target.browser.isConnected)

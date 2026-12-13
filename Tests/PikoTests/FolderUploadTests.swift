@@ -97,9 +97,12 @@ private final class FolderFixture {
     let coordinator = TransferCoordinator()
     try await coordinator.upload(backend: backend, storageID: 1, sources: [folder], directory: "/")
     #expect(coordinator.results.count == 3)
-    #expect(coordinator.results.allSatisfy {
-        if case .uploadConflict = $0.outcome { true } else { false }
-    })
+    // Only the folder clashes; its contents are left out with it.
+    #expect(coordinator.summary.conflicts.map { ($0.source as NSString).lastPathComponent } == ["demo files"])
+    #expect(coordinator.results.dropFirst().allSatisfy { $0.outcome == .insideSkippedFolder })
+    let message = coordinator.summary.uploadMessage(directory: "/")
+    #expect(Notice.split(message).title == "“demo files” wasn't uploaded")
+    #expect(!message.contains("new.txt"))
     #expect(try await backend.contents(storageID: 1, path: "/Demo Files") == before)
 }
 
@@ -115,9 +118,8 @@ private final class FolderFixture {
     try await coordinator.upload(backend: backend, storageID: 1, sources: [file], directory: "/")
     try await coordinator.upload(backend: backend, storageID: 1, sources: [folder], directory: "/")
     #expect(coordinator.results.count == 2)
-    #expect(coordinator.results.allSatisfy {
-        if case .uploadConflict = $0.outcome { true } else { false }
-    })
+    #expect(coordinator.summary.conflicts.count == 1)
+    #expect(coordinator.results.last?.outcome == .insideSkippedFolder)
     let remote = try #require(
         try await backend.contents(storageID: 1, path: "/").first { $0.name == "Collision" })
     #expect(!remote.isFolder)
@@ -135,7 +137,8 @@ private final class FolderFixture {
     let coordinator = TransferCoordinator()
     try await coordinator.upload(backend: backend, storageID: 1, sources: [folder, good], directory: "/")
     #expect(coordinator.results.filter { if case .failed = $0.outcome { true } else { false } }.count == 1)
-    #expect(coordinator.results.filter { $0.outcome == .notAttempted }.count == 2)
+    #expect(coordinator.results.filter { $0.outcome == .insideSkippedFolder }.count == 2)
+    #expect(coordinator.summary.pending == 0)
     #expect(coordinator.results.last?.outcome == .uploaded("/good.txt"))
     #expect(try await backend.contents(storageID: 1, path: "/").allSatisfy { $0.name != "Denied" })
 }

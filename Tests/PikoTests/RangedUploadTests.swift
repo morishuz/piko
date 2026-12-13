@@ -39,7 +39,7 @@ import Testing
         #expect(model.transfers.results.count == 1)
         #expect(model.transfers.results.contains {
             if case .failed(let message) = $0.outcome {
-                message.contains(String(format: "0x%04x", code))
+                message.contains(String(format: "0x%04X", code))
             } else { false }
         })
         #expect(!snapshot.closed)

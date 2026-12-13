@@ -16,6 +16,10 @@ enum RemotePath {
             }
         }
     }
+    /// Byte-for-byte equality. Swift's `==` treats differently normalised
+    /// Unicode as equal, which would confuse two distinct names on a device.
+    static func identical(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+
     static func validateName(_ name: String) throws {
         guard MTPObjectName.isSafePathComponent(name) else {
             throw BackendError.invalidPath(name)

@@ -14,7 +14,7 @@ enum RangedUpload {
     static let requiredOperations: Set<UInt16> = [
         WriteOperation.sendObjectInfo.rawValue, WriteOperation.sendObject.rawValue,
         ReadSession.beginEditObjectCode, ReadSession.sendPartialObjectCode,
-        ReadSession.endEditObjectCode, 0x100B,
+        ReadSession.endEditObjectCode, ReadSession.deleteObjectCode,
     ]
 
     static func send(
@@ -99,7 +99,7 @@ enum RangedUpload {
     ) async throws -> ObjectInfo {
         let actual = try await session.objectInfo(handle: handle)
         guard actual.storageID == info.storageID, sameParent(actual.parent, info.parent),
-            Data(actual.filename.utf8) == Data(info.filename.utf8),
+            RemotePath.identical(actual.filename, info.filename),
             expectedFormat == nil || actual.format == expectedFormat,
             !actual.isDirectory else { throw SwiftBackendError.invalidMetadata }
         let actualSize: UInt64

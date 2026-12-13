@@ -38,13 +38,7 @@ struct UploadSnapshot: Sendable {
             throw UploadError.sourceChanged
         }
 
-        let fm = FileManager.default
-        let directory = temporaryDirectory.appendingPathComponent(
-            "piko-upload-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(
-            at: directory, withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700])
-        TemporaryFolders.shared.register(directory)
+        let directory = try TemporaryFolders.shared.make(.upload, in: temporaryDirectory)
         do {
             let copy = directory.appendingPathComponent(source.lastPathComponent)
             // An APFS clone is instant and shares the source's disk blocks.
