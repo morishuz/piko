@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 — 2026-12-13
+
+Build 70.
 
 ### Added
 
@@ -8,6 +10,8 @@
 - A free-space check before each upload.
 - The Bin adds a `.nomedia` file so binned photos and videos stay out of Android
   galleries.
+- Click the Name, Date or Size column header to sort the file list; click again
+  to reverse it. Folders stay first.
 
 ### Changed
 
@@ -19,10 +23,15 @@
   happened.
 - Much less device traffic when connecting, deleting, and uploading to big folders.
 - A renamed or updated device keeps its existing Bin.
+- When a folder can't be uploaded or copied because its name is already in use,
+  it counts as one skipped item instead of one per file inside it.
+- The Bin's "already exists" message names the item in the way.
 
 ### Fixed
 
 - Downloads keep the date reported by the device and get ordinary permissions.
+- The Bin's item count no longer stays blank after a quick deletion, or on a
+  second storage such as an SD card.
 - Items with duplicate or invalid names no longer drop the connection.
 - Unfinished files left by Quit Now or a crash are removed at the next launch.
 - Thumbnails no longer disappear in large windows.
