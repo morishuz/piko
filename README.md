@@ -23,9 +23,9 @@ Available actions depend on your device. Existing files are never overwritten.
 
 ## Download
 
-**[Download Piko for macOS — Apple Silicon](https://github.com/morishuz/piko/releases/download/v0.16.0/Piko-macOS-arm64.zip)**
+**[Download Piko for macOS — Apple Silicon](https://github.com/morishuz/piko/releases/download/v0.17.0/Piko-macOS-arm64.zip)**
 
-[All releases](https://github.com/morishuz/piko/releases) · [SHA-256](https://github.com/morishuz/piko/releases/download/v0.16.0/Piko-macOS-arm64.zip.sha256)
+[All releases](https://github.com/morishuz/piko/releases) · [SHA-256](https://github.com/morishuz/piko/releases/download/v0.17.0/Piko-macOS-arm64.zip.sha256)
 
 Or install through our [Homebrew tap](https://github.com/morishuz/homebrew-tap):
 
