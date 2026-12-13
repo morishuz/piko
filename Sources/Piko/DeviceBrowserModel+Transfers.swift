@@ -126,9 +126,7 @@ extension DeviceBrowserModel {
                 throw TransferError.filePromiseDestinationExists
             }
             try FileManager.default.moveItem(at: produced, to: finalURL)
-            diagnostics?.record(
-                .download, since: started, transferID: transferID,
-                transferDirection: .download)
+            recordTransfer(.download, since: started, failure: nil, transferID: transferID)
         } catch is CancellationError {
             recordTransfer(.download, since: started, failure: .cancelled, transferID: transferID)
             // An expected stop must not present a Piko error dialog or

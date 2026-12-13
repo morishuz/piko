@@ -90,8 +90,8 @@ extension DeviceBrowserModel {
             isLoadingDirectory = false
             diagnostics?.record(.recovery, since: started, recoveryID: recoveryID)
             countBinsInBackground(session: generation)
-            if transferConfirmation != nil {
-                transferConfirmation! += "\n\nPiko has reconnected to the device."
+            if let result = transferConfirmation {
+                transferConfirmation = result + "\n\nPiko has reconnected to the device."
             }
             return true
         } catch {

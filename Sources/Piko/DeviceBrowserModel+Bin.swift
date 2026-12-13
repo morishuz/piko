@@ -37,6 +37,7 @@ extension DeviceBrowserModel {
         let storage = selectedStorageID
         let session = sessionGeneration
         let alert = NSAlert()
+        let more = snapshot.count > 8 ? "\n…and \(snapshot.count - 8) more" : ""
         let verb: String
         switch action {
         case .trash:
@@ -47,7 +48,7 @@ extension DeviceBrowserModel {
             verb = "Restore"
             alert.messageText = "Restore \(Notice.count(snapshot.count, "item"))?"
             alert.informativeText = "They go back to where they were. If something with the same name is already there, that item isn't restored.\n\n"
-                + snapshot.prefix(8).compactMap { originalLocation(for: $0) }.joined(separator: "\n")
+                + snapshot.prefix(8).compactMap { originalLocation(for: $0) }.joined(separator: "\n") + more
         case .delete:
             verb = emptying ? "Empty Bin Permanently" : "Delete Permanently"
             alert.alertStyle = .warning
@@ -55,8 +56,7 @@ extension DeviceBrowserModel {
             alert.informativeText = "This deletes them from the device, including everything inside folders. You can't undo this.\n\n"
                 + snapshot.prefix(8).map { item in
                     emptying ? (binListing?.items.first { $0.entry == item }?.file.name ?? "Retained recovery notes") : item.name
-                }.joined(separator: "\n")
-                + (snapshot.count > 8 ? "\n…and \(snapshot.count - 8) more" : "")
+                }.joined(separator: "\n") + more
         }
         alert.addButton(withTitle: verb)
         alert.addButton(withTitle: "Cancel")
@@ -159,10 +159,11 @@ extension DeviceBrowserModel {
         let epoch = binContentsEpoch
         Task { [weak self] in
             for (storageID, readiness) in pending {
-                guard let count = try? await deviceBin.count(storageID: storageID, roots: readiness.roots),
-                    let self, session == self.sessionGeneration, epoch == self.binContentsEpoch,
-                    var current = self.binReadiness[storageID], current.roots == readiness.roots,
-                    current.count == nil, current.ready else { return }
+                let count = try? await deviceBin.count(storageID: storageID, roots: readiness.roots)
+                guard let self, session == self.sessionGeneration, epoch == self.binContentsEpoch else { return }
+                // One storage failing to count must not leave the others blank.
+                guard let count, var current = self.binReadiness[storageID], current.roots == readiness.roots,
+                    current.count == nil, current.ready else { continue }
                 current.count = count
                 self.binReadiness[storageID] = current
             }
