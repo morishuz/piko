@@ -13,7 +13,8 @@ zsh scripts/verify-package.sh
 
 Packaging produces `dist/Piko.zip` containing only Piko.app, with its version and
 icon. `swift run Piko` uses development identity. CI also runs release-mode tests
-and Address Sanitizer checks, then launches the packaged app on macOS 14.
+and Address Sanitizer checks, then launches the packaged app on the oldest
+macOS GitHub provides (currently 15).
 Keep generated builds and diagnostic exports out of commits.
 
 ## Local Developer ID signing and notarization
@@ -51,7 +52,7 @@ Release CI requires these GitHub Actions secrets: `PIKO_CERTIFICATE_BASE64`
 and `PIKO_TEAM_ID`. Keep them in GitHub Secrets, never workflow source or logs.
 Only the Release workflow forwards them; pull-request and ordinary branch builds
 receive none. Release jobs import the identity into a temporary Keychain and
-remove it afterward. The final stapled ZIP is verified again on macOS 14 before
+remove it afterward. The final stapled ZIP is verified again on the oldest available macOS before
 a draft can be created. Manual Release runs on main produce notarized artifacts
 without creating a release. Do not replace CI assets with a local build to bypass
 release checks.
@@ -87,7 +88,7 @@ See the [user guide](docs/USER_GUIDE.md) for Bin behavior and diagnostic privacy
    in `Sources/MTPIntegrityKit/IntegrityKit.swift`. Commit, then push the matching
    `vX.Y.Z` tag. Keep the README pointing to the existing download for now.
 2. Wait for that tag's **Release** workflow to succeed, including tests, Address
-   Sanitizer, package verification, and the macOS 14 startup check. A failed run
+   Sanitizer, package verification, and the startup check. A failed run
    must not be bypassed with a manually uploaded local build; fix it and release
    a new version if source changes are needed.
 3. Review the generated draft, its version, ZIP/checksum, and release notes.

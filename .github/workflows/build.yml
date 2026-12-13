@@ -125,9 +125,11 @@ jobs:
           compression-level: 0
 
   compatibility:
-    name: Launch packaged app on macOS 14
+    # GitHub no longer offers macOS 14 machines, so this runs on the oldest it
+    # does. The app still targets macOS 14.
+    name: Launch packaged app on oldest available macOS
     needs: build
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 10
     permissions:
       contents: read
@@ -141,12 +143,12 @@ jobs:
           persist-credentials: false
       - name: Download and verify the release binary
         run: |
-          test "$(sw_vers -productVersion | cut -d. -f1)" = 14
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT_NAME" --dir dist
           cd dist
           shasum -a 256 --check "$ARTIFACT_NAME.zip.sha256"
           mv "$ARTIFACT_NAME.zip" Piko.zip
-      - name: Verify package on oldest supported macOS
+      - name: Verify package on oldest available macOS
         env:
           PIKO_REQUIRE_NOTARIZATION: ${{ inputs.sign-release && '1' || '0' }}
           PIKO_EXPECTED_TEAM_ID: ${{ secrets.PIKO_TEAM_ID }}
@@ -161,7 +163,7 @@ jobs:
               try:
                   code = app.wait(timeout=10)
               except subprocess.TimeoutExpired:
-                  print('Piko remained running on macOS 14 for 10 seconds.')
+                  print('Piko remained running for 10 seconds.')
               else:
                   raise SystemExit(f'Piko exited unexpectedly during startup: {code}')
           finally:
