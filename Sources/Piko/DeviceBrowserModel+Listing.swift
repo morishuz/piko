@@ -105,7 +105,7 @@ extension DeviceBrowserModel {
         browserDragID = UUID()
         currentPath = path
         if let binFolderPath, !BinLayout.contains(path, in: binFolderPath) { self.binFolderPath = nil }
-        files = contents.files.sorted(by: MTPFile.browserOrder)
+        files = contents.files.sorted(by: fileSort.inOrder)
         binListing = contents.bin
         browsingIssue = contents.warning
         state = .connected

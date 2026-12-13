@@ -20,6 +20,8 @@ struct RemoteFileTable: NSViewRepresentable {
     let isEnabled: Bool
     let onOpen: (MTPFile) -> Void
     let onDownload: () -> Void
+    var sort = FileSort()
+    var onSort: (FileSort) -> Void = { _ in }
     var browserDragID = UUID()
     var directory = "/"
     var onRemoteDrag: ([MTPFile], UUID) -> Void = { _, _ in }
@@ -64,6 +66,7 @@ struct RemoteFileTable: NSViewRepresentable {
         name.minWidth = 220
         name.width = 480
         name.resizingMask = [.autoresizingMask, .userResizingMask]
+        name.sortDescriptorPrototype = NSSortDescriptor(key: FileSort.Key.name.rawValue, ascending: true)
         table.addTableColumn(name)
 
         let date = NSTableColumn(identifier: .remoteDateColumn)
@@ -71,6 +74,7 @@ struct RemoteFileTable: NSViewRepresentable {
         date.minWidth = 130
         date.width = 170
         date.resizingMask = .userResizingMask
+        date.sortDescriptorPrototype = NSSortDescriptor(key: FileSort.Key.date.rawValue, ascending: true)
         table.addTableColumn(date)
 
         let size = NSTableColumn(identifier: .remoteSizeColumn)
@@ -78,6 +82,7 @@ struct RemoteFileTable: NSViewRepresentable {
         size.minWidth = 80
         size.width = 100
         size.resizingMask = .userResizingMask
+        size.sortDescriptorPrototype = NSSortDescriptor(key: FileSort.Key.size.rawValue, ascending: true)
         table.addTableColumn(size)
 
         let menu = NSMenu()
@@ -128,6 +133,7 @@ struct RemoteFileTable: NSViewRepresentable {
         private let dates = DeviceDateFormatter()
         var displayedFiles: [MTPFile] = []
         var synchronizingSelection = false
+        private var synchronizingSort = false
         private var contextFile: MTPFile?
         private var contextSelection: [MTPFile] = []
         private let promiseQueue: OperationQueue = {
@@ -167,8 +173,21 @@ struct RemoteFileTable: NSViewRepresentable {
                 tableView.reloadData()
                 synchronizingSelection = false
             }
+            let wanted = [NSSortDescriptor(key: parent.sort.key.rawValue, ascending: parent.sort.ascending)]
+            if tableView.sortDescriptors != wanted {
+                synchronizingSort = true
+                tableView.sortDescriptors = wanted
+                synchronizingSort = false
+            }
             synchronizeSelection(in: tableView)
             reportVisible()
+        }
+
+        /// A header click; the model re-sorts and the new order comes back in `update`.
+        func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+            guard !synchronizingSort, let first = tableView.sortDescriptors.first,
+                let key = first.key.flatMap(FileSort.Key.init(rawValue:)) else { return }
+            parent.onSort(FileSort(key: key, ascending: first.ascending))
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int { parent.files.count }

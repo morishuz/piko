@@ -253,6 +253,8 @@ struct DeviceContentView: View {
                 } else { model.open(file) }
             },
             onDownload: model.downloadSelected,
+            sort: model.fileSort,
+            onSort: model.sortFiles,
             browserDragID: model.browserDragID,
             directory: model.currentPath,
             onRemoteDrag: { files, id in

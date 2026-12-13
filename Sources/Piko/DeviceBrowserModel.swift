@@ -38,6 +38,7 @@ final class DeviceBrowserModel: ObservableObject {
     }
     @Published var selectedFileIDs: Set<UInt32> = []
     @Published var fileViewMode: FileViewMode = .list
+    @Published private(set) var fileSort = FileSort()
     @Published var isGeneratingThumbnails = false
     @Published var browsingIssue: String?
     @Published var operationError: String? {
@@ -367,6 +368,12 @@ final class DeviceBrowserModel: ObservableObject {
     func refresh() {
         guard isConnected, !isTransferring else { return }
         Task { await load(path: currentPath, refreshBin: true) }
+    }
+
+    func sortFiles(by sort: FileSort) {
+        guard sort != fileSort else { return }
+        fileSort = sort
+        files.sort(by: sort.inOrder)
     }
 
     func selectAll() {
