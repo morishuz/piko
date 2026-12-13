@@ -52,3 +52,36 @@ final class DeviceDateFormatter {
         return zoned.string(from: date.addingTimeInterval(TimeInterval(-offset)))
     }
 }
+
+/// Parses an MTP timestamp for use as a local file date. A timestamp without a
+/// zone is read as this Mac's local time, matching how uploads write it.
+enum DeviceDate {
+    static func parse(_ raw: String) -> Date? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.utf8.count <= 64,
+            let match = text.wholeMatch(of:
+                /(\d{4})-?(\d{2})-?(\d{2})T(\d{2}):?(\d{2}):?(\d{2})(?:\.\d{1,9})?(?:(Z)|([+-])(\d{2}):?(\d{2}))?/)
+        else { return nil }
+        let values = match.output
+        var parts = DateComponents()
+        parts.year = Int(values.1); parts.month = Int(values.2); parts.day = Int(values.3)
+        parts.hour = Int(values.4); parts.minute = Int(values.5); parts.second = Int(values.6)
+        var calendar = Calendar(identifier: .gregorian)
+        if values.7 != nil {
+            calendar.timeZone = .gmt
+        } else if let sign = values.8, let hours = values.9.flatMap({ Int($0) }),
+            let minutes = values.10.flatMap({ Int($0) }) {
+            guard hours < 24, minutes < 60, let zone = TimeZone(
+                secondsFromGMT: (hours * 60 + minutes) * 60 * (sign == "-" ? -1 : 1)) else { return nil }
+            calendar.timeZone = zone
+        } else {
+            calendar.timeZone = .current
+        }
+        guard let year = parts.year, year >= 1970, let month = parts.month, (1...12).contains(month),
+            let hour = parts.hour, hour < 24, let minute = parts.minute, minute < 60,
+            let second = parts.second, second < 60, let date = calendar.date(from: parts),
+            calendar.component(.month, from: date) == month,
+            calendar.component(.day, from: date) == parts.day else { return nil }
+        return date
+    }
+}

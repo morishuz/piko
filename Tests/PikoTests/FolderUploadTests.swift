@@ -169,14 +169,14 @@ private final class FolderFixture {
     let backend = DemoBackend(delay: .zero)
     _ = try await backend.connect()
     let coordinator = TransferCoordinator()
-    await #expect(throws: UploadError.unsupportedSource) {
+    await #expect(throws: UploadError.unsupportedItem("Unsafe/loop")) {
         try await coordinator.upload(backend: backend, storageID: 1, sources: [folder], directory: "/")
     }
     #expect(coordinator.results.isEmpty)
     #expect(!coordinator.isRunning)
     #expect(try await backend.contents(storageID: 1, path: "/").map(\.name) == ["Demo Files"])
     let package = try local.directory("Example.app")
-    #expect(throws: UploadError.unsupportedSource) { try UploadPlan.build(sources: [package]) }
+    #expect(throws: UploadError.unsupportedItem("Example.app")) { try UploadPlan.build(sources: [package]) }
 }
 
 @Test func folderPlanLimitsCancellationAndAncestorChanges() throws {

@@ -121,7 +121,7 @@ final class RemoteTransferCoordinator: ObservableObject {
         guard !started else { return }
         started = true
         defer {
-            if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) }
+            if let temporaryDirectory { TemporaryFolders.shared.remove(temporaryDirectory) }
             phase = .finished
         }
         do {
@@ -201,7 +201,7 @@ final class RemoteTransferCoordinator: ObservableObject {
                 break
             } catch BinError.uncertain {
                 sourceSessionError = .reconnectRequired
-                results.append(RemoteTransferResult(path: file.path, outcome: .uncertain("Inspect the source and destination before retrying the move.")))
+                results.append(RemoteTransferResult(path: file.path, outcome: .uncertain("The move couldn't be confirmed. Check both folders before trying again.")))
                 appendPending(request.source.files.dropFirst(index + 1).map(\.path))
                 break
             } catch {
@@ -229,6 +229,7 @@ final class RemoteTransferCoordinator: ObservableObject {
         }
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("piko-device-copy-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        TemporaryFolders.shared.register(temporary)
         temporaryDirectory = temporary
         var blocked: [([String], RemoteTransferResult.Outcome)] = []
         for (index, item) in plan.enumerated() {
@@ -263,7 +264,7 @@ final class RemoteTransferCoordinator: ObservableObject {
                     if disposition == .skippedExisting { blocked.append((item.components, .skipped)) }
                     results.append(RemoteTransferResult(path: file.path, outcome: disposition == .created ? .folderCreated : .skipped))
                 } else {
-                    if let limit = destination.maximumUploadFileSize, file.size > limit { throw SwiftBackendError.unsupportedSize }
+                    if let limit = await destination.maximumUploadFileSize(for: request.storageID), file.size > limit { throw UploadError.tooLarge }
                     // Preserve the existing upload metadata exclusion policy.
                     if file.name == ".DS_Store" {
                         results.append(RemoteTransferResult(path: file.path, outcome: .excluded)); continue
@@ -329,25 +330,58 @@ final class RemoteTransferCoordinator: ObservableObject {
                 }
             }
         guard hasIssue else { return nil }
-        return resultMessage + (upload.summary.cancellationNeedsInspection
-            ? "\n\n" + upload.summary.uploadMessage(directory: request.directory) : "")
+        return resultMessage
     }
 
+    /// Says only what happened, in the same style as upload summaries.
     var resultMessage: String {
         func count(_ outcome: RemoteTransferResult.Outcome) -> Int { results.filter { $0.outcome == outcome }.count }
         let failures = results.filter { if case .failed = $0.outcome { true } else { false } }
         let uncertain = results.filter { if case .uncertain = $0.outcome { true } else { false } }
-        let details = (failures + uncertain).prefix(8).map { item in
+        let moving = request.operation == .move
+        let verb = moving ? "moved" : "copied"
+        let noun = moving ? "Move" : "Copy"
+        let skipped = count(.skipped), pending = count(.notAttempted), cancelled = count(.cancelled)
+        let done = count(.moved) + count(.copied)
+        let destination = request.destination.displayName
+        let folder = Notice.folder(request.directory)
+        let interrupted = sourceSessionError != nil || destinationSessionError != nil
+        let headline: String
+        if interrupted { headline = "\(noun) interrupted" }
+        else if !uncertain.isEmpty { headline = "Some items may not have \(verb) completely" }
+        else if !failures.isEmpty { headline = "\(Notice.count(failures.count, "item")) couldn't be \(verb)" }
+        else if stopRequested || pending > 0 || cancelled > 0 { headline = "\(noun) stopped" }
+        else if skipped > 0 { headline = "\(Notice.count(skipped, "item")) weren't \(verb)" }
+        else { headline = "\(noun) finished" }
+        var body: [String] = []
+        if interrupted {
+            let lost = sourceSessionError != nil ? request.source.source.displayName : destination
+            body.append("The connection to \(lost) was lost.")
+        }
+        body.append(Notice.list([
+            done > 0 ? "\(Notice.count(done, "item")) \(verb) to \(folder) on \(destination)" : nil,
+            count(.folderCreated) > 0 ? "\(Notice.count(count(.folderCreated), "folder")) created" : nil,
+            skipped > 0 ? "\(skipped) skipped because the name is already in use" : nil,
+            failures.count > 0 ? "\(failures.count) failed" : nil,
+            uncertain.count > 0 ? "\(uncertain.count) may be incomplete" : nil,
+            cancelled > 0 ? "\(cancelled) cancelled" : nil,
+            pending > 0 ? "\(pending) not started" : nil,
+            count(.excluded) > 0 ? "\(Notice.count(count(.excluded), "Mac system file")) left out" : nil,
+        ]))
+        let details = (failures + uncertain).prefix(8).map { item -> String in
             let message: String
             switch item.outcome { case .failed(let value), .uncertain(let value): message = value; default: message = "" }
             return "\((item.path as NSString).lastPathComponent): \(message)"
-        }.joined(separator: "\n")
-        return "\(title)\nDestination: \(request.directory)\n\n"
-            + "\(count(.moved)) moved, \(count(.copied)) copied (size checked), \(count(.folderCreated)) folders created, "
-            + "\(count(.skipped)) conflicts skipped, \(count(.excluded)) metadata items excluded, \(failures.count) failed, "
-            + "\(uncertain.count) uncertain, \(count(.cancelled)) cancelled, \(count(.notAttempted)) not attempted."
-            + (stopRequested ? "\nTransfer stopped. Completed items were kept." : "")
-            + (request.operation == .copy ? "\nOriginal files remain on the source device." : "")
-            + (details.isEmpty ? "" : "\n\n\(details)")
+        }
+        if !details.isEmpty {
+            body.append(details.joined(separator: "\n")
+                + (failures.count + uncertain.count > 8 ? "\n…and \(failures.count + uncertain.count - 8) more." : ""))
+        }
+        if !uncertain.isEmpty || upload.summary.cancellationNeedsInspection {
+            body.append("A partly copied file may be left in \(folder) on \(destination). Check it before trying again.")
+        } else if moving, done < results.count {
+            body.append("Anything that wasn't moved is still in its original place.")
+        }
+        return Notice.make(headline, body)
     }
 }

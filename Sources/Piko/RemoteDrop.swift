@@ -111,7 +111,7 @@ extension DeviceManager {
             for browser in request.participants {
                 guard browser.reserve(for: transfer) else {
                     for reserved in request.participants { reserved.release(transfer, sessionError: nil) }
-                    device.browser.transferConfirmation = "Transfer not started: a participating device became busy."
+                    device.browser.transferConfirmation = "Transfer not started\n\nOne of the devices is busy. Try again when it has finished."
                     return
                 }
             }

@@ -47,7 +47,7 @@ struct DeviceContentView: View {
         }
 
         .alert(
-            "\(deviceName) — Transfer Needs Attention",
+            Notice.split(model.transferConfirmation ?? "").title,
             isPresented: Binding(
                 get: { model.transferConfirmation != nil },
                 set: { if !$0 { model.transferConfirmation = nil } }
@@ -57,7 +57,7 @@ struct DeviceContentView: View {
                 model.transferConfirmation = nil
             }
         } message: {
-            Text(model.transferConfirmation ?? "Some items could not be transferred.")
+            Text(Notice.split(model.transferConfirmation ?? "").body)
         }
     }
 
@@ -110,10 +110,10 @@ struct DeviceContentView: View {
     private var browser: some View {
         VStack(spacing: 0) {
             HStack {
-                if model.selectedStorage.map({ $0.info.accessCapability != 0 }) == true || model.writeRestriction != nil {
+                if model.selectedStorage.map({ $0.info.accessCapability != 0 }) == true {
                     Image(systemName: "lock")
                         .foregroundStyle(.secondary)
-                        .help(model.writeRestriction ?? "Read-only storage")
+                        .help("Read-only storage")
                         .accessibilityLabel("Read-only storage")
                 }
                 Button {
@@ -191,7 +191,7 @@ struct DeviceContentView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 if model.binListing?.items.contains(where: { $0.originalPath == nil }) == true {
-                    Text("Unrecognised items are excluded from Empty Bin. Inspect them individually before deleting anything.")
+                    Text("Piko doesn't recognise some items here, so Empty Bin leaves them alone.")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14).padding(.bottom, 8)
@@ -312,14 +312,14 @@ struct DeviceContentView: View {
         case .connecting:
             return "Connecting… Unlock the device and allow file access if prompted."
         case .recovering:
-            return "Transfer stopped — restoring a fresh MTP session…"
+            return "Transfer stopped — reconnecting…"
         case .disconnecting:
             return "Disconnecting…"
         case .connected:
             if model.isTransferring {
                 return model.binStatus ?? "Transferring files…"
             } else if model.uploadNeedsReconnect {
-                return "Upload outcome uncertain — inspect the device and reconnect before uploading again."
+                return "The last upload may be incomplete — check the device and reconnect before uploading again."
             } else {
                 return model.selectedStorage?.displayName ?? "Connected"
             }

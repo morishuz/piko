@@ -37,6 +37,7 @@ reconnect, and inspect both locations before trying again.
 
 - **Move to Bin** keeps files on the same device storage, in a visible **Piko Bin**
   folder. It does not free space. Availability depends on device capabilities.
+  Piko creates the folder the first time you move something to the Bin.
 - Open the Bin, select an item, and choose **Restore…** to return it to its
   original location. Existing files are not overwritten; resolve any conflict
   before retrying.

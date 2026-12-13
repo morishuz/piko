@@ -26,6 +26,7 @@ struct DownloadDestination {
         let staging = root.appendingPathComponent(".piko-staging-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        TemporaryFolders.shared.register(staging)
         return staging
     }
 

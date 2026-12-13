@@ -5,18 +5,21 @@ import MTPWire
 enum SwiftBackendError: LocalizedError, Equatable {
     case missingOperations([UInt16])
     case invalidMetadata, staleSelection, unsupportedSize
+    case unusableItems(String)
 
     var errorDescription: String? {
         switch self {
         case .missingOperations(let codes):
-            "This device does not advertise the required read operations: "
-                + codes.map { String(format: "0x%04x", $0) }.joined(separator: ", ")
+            "This device doesn't support the features Piko needs to read it. (Missing: "
+                + codes.map { String(format: "0x%04X", $0) }.joined(separator: ", ") + ")"
         case .invalidMetadata:
-            "The device returned inconsistent or ambiguous metadata. Reconnect before trying again."
+            "The device sent confusing information about its files. Disconnect and reconnect it, then try again."
         case .staleSelection:
-            "The selection belongs to an earlier session or its metadata changed. Refresh and select it again."
+            "This item has changed since it was listed. Refresh and select it again."
         case .unsupportedSize:
-            "Files with an unknown size or extended-length format are not supported."
+            "This device can't transfer files larger than 4 GB."
+        case .unusableItems(let path):
+            "“\(Notice.folder(path))” contains items with invalid or duplicate names. Rename them on the device, then try again."
         }
     }
 }
@@ -24,7 +27,7 @@ enum SwiftBackendError: LocalizedError, Equatable {
 struct MTPConnectionOutOfSync: LocalizedError, DiagnosticError {
     let underlying: any Error
     var errorDescription: String? {
-        "The device is not ready for a new MTP session. An interrupted transfer may still be active. Unplug the phone or camera's USB cable, reconnect it, unlock it and select File Transfer, then click Connect. Reopening the app alone may not clear this state."
+        "The device is still busy with an earlier transfer. Unplug the USB cable and plug it back in, unlock the device and choose File Transfer, then click Connect."
     }
     var diagnosticFailure: DiagnosticFailure { .classify(underlying) }
 }
@@ -93,6 +96,51 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     }
     private var connection: ConnectedSession?
     private static let listingLimit = 100_000
+    private static let ordinarySizeLimit = Int64(UInt32.max) - 13
+
+    /// Metadata already read from the current session. Folder handles are
+    /// revalidated on every use. Entries are reused only for handles the device
+    /// still lists, and only for a short time, so a rename made on the device
+    /// during a long batch is noticed. Never survives a session replacement.
+    private struct DirectoryCache {
+        struct FolderKey: Hashable { let storageID: UInt32; let path: Data }
+        struct ListingKey: Hashable { let storageID: UInt32; let parent: UInt32 }
+        struct Listing { let path: Data; let readAt: ContinuousClock.Instant; var entries: [UInt32: MTPFile] }
+        static let lifetime = Duration.seconds(60)
+        static let listingLimit = 8
+        let generation: UUID
+        var folders: [FolderKey: UInt32] = [:]
+        var listings: [ListingKey: Listing] = [:]
+
+        mutating func store(_ listing: Listing, for key: ListingKey) {
+            listings[key] = listing
+            while listings.count > Self.listingLimit,
+                let oldest = listings.min(by: { $0.value.readAt < $1.value.readAt }) {
+                listings[oldest.key] = nil
+            }
+        }
+    }
+    private var directoryCache: DirectoryCache?
+
+    /// Writing into a folder can change that folder's own metadata.
+    private func forgetMetadata(of handles: UInt32...) {
+        guard var cache = directoryCache else { return }
+        directoryCache = nil
+        for key in cache.listings.keys {
+            for handle in handles { cache.listings[key]?.entries[handle] = nil }
+        }
+        directoryCache = cache
+    }
+
+    /// Who is reading a directory decides what one unusable item means.
+    private enum ListingMode {
+        /// Display: hide it and say so.
+        case browse
+        /// A complete view is required: refuse, but keep the connection.
+        case strict
+        /// Locating or conflict-checking a name: an unusable name is irrelevant.
+        case resolve
+    }
 
     init(
         canCancelActiveTransfer: Bool = false,
@@ -230,7 +278,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             diagnostics?.record(.deviceDetails, sessionID: fresh.diagnosticSessionID,
                 details: .device(manufacturer: device.manufacturer, model: device.model, firmware: device.deviceVersion))
             let monitoredOperations = Set(ReadOperation.allCases.map(\.rawValue) + WriteOperation.allCases.map(\.rawValue))
-                .union(RangedUpload.requiredOperations).union([ReadSession.getPartialObjectCode])
+                .union(RangedUpload.requiredOperations).union([ReadSession.getPartialObjectCode, ReadSession.getPartialObject64Code, ReadSession.getObjectPropertyValueCode])
             for (index, storage) in result.enumerated() {
                 diagnostics?.record(.deviceCapabilities, capabilities: DiagnosticCapabilities(
                     storageIndex: index, storageAccess: storage.info.accessCapability,
@@ -301,6 +349,14 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             && RangedUpload.requiredOperations.isSubset(of: connection.operations)
     }
 
+    /// Files of 4 GiB or more need Android's ranged writes, plus a way to check
+    /// the real size afterwards.
+    func maximumUploadFileSize(for storageID: UInt32) async -> Int64? {
+        let ranged = await supportsUploadCancellation(to: storageID)
+        return ranged && connection?.operations.contains(ReadSession.getObjectPropertyValueCode) == true
+            ? nil : maximumUploadFileSize
+    }
+
     func supportsBinDeletion(storageID: UInt32) async -> Bool {
         guard let connection else { return false }
         return connection.writableStorageIDs.contains(storageID)
@@ -316,7 +372,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         try RemotePath.validateName(file.name)
         guard BinLayout.isCandidateRoot(root), file.path != root,
             file.path.utf8.starts(with: (root + "/").utf8),
-            file.path != RemotePath.appending(BinLayout.markerName, to: root),
+            !BinLayout.isHousekeeping(file.name) || file.parentPath != root,
             file.path == RemotePath.appending(file.name, to: file.parentPath) else { throw BinError.invalidEntry }
         guard let connection, file.sessionID == connection.generation else { throw BinError.changed }
         guard await supportsBinDeletion(storageID: storageID) else { throw BinError.unsupported }
@@ -325,10 +381,10 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         var acceptedDelete = false
         do {
             let source = try await resolveDirectory(session: session, generation: connection.generation,
-                storageID: storageID, path: file.parentPath)
+                storageID: storageID, path: file.parentPath, reuse: true)
             guard source.entries.contains(file) else { throw BinError.changed }
             let info = try await session.objectInfo(handle: file.id)
-            guard info.protectionStatus == 0, try makeFile(info, handle: file.id,
+            guard info.protectionStatus == 0, try await remoteFile(info, session: session, handle: file.id,
                 storageID: storageID, parent: source.handle, path: file.parentPath,
                 generation: connection.generation) == file else { throw BinError.changed }
             if file.isFolder {
@@ -339,8 +395,9 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             invokedDelete = true
             try await session.deleteObject(handle: file.id)
             acceptedDelete = true
+            forgetMetadata(of: source.handle)
             let after = try await resolveDirectory(session: session, generation: connection.generation,
-                storageID: storageID, path: file.parentPath)
+                storageID: storageID, path: file.parentPath, reuse: true)
             guard !after.entries.contains(where: { $0.id == file.id || $0.path == file.path }) else {
                 throw BinError.changed
             }
@@ -405,16 +462,16 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         do {
             let source = try await resolveDirectory(
                 session: session, generation: connection.generation,
-                storageID: storageID, path: file.parentPath)
+                storageID: storageID, path: file.parentPath, reuse: true)
             guard source.entries.contains(file) else { throw SwiftBackendError.staleSelection }
             let target = try await resolveDirectory(
                 session: session, generation: connection.generation,
-                storageID: storageID, path: directory)
+                storageID: storageID, path: directory, reuse: true)
             guard !target.entries.contains(where: {
                 RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name)
             }) else { throw BinError.conflict(directory) }
             let info = try await session.objectInfo(handle: file.id)
-            let fresh = try makeFile(info, handle: file.id, storageID: storageID,
+            let fresh = try await remoteFile(info, session: session, handle: file.id, storageID: storageID,
                 parent: source.handle, path: file.parentPath, generation: connection.generation)
             guard fresh == file, info.protectionStatus == 0 else {
                 throw SwiftBackendError.staleSelection
@@ -427,9 +484,10 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                     storageID: storageID, objectHandle: file.id))
             try await session.moveObject(handle: file.id, storageID: storageID, parent: target.handle)
             acceptedMove = true
+            forgetMetadata(of: source.handle, target.handle, file.id)
             let after = try await resolveDirectory(
                 session: session, generation: connection.generation,
-                storageID: storageID, path: directory)
+                storageID: storageID, path: directory, reuse: true)
             let matches = after.entries.filter { Data($0.name.utf8) == Data(file.name.utf8) }
             guard matches.count == 1, let moved = matches.first,
                 moved.size == file.size, moved.isFolder == file.isFolder else {
@@ -437,7 +495,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             }
             let original = try await resolveDirectory(
                 session: session, generation: connection.generation,
-                storageID: storageID, path: file.parentPath)
+                storageID: storageID, path: file.parentPath, reuse: true)
             guard !original.entries.contains(where: {
                 RemotePath.collisionKey($0.name) == RemotePath.collisionKey(file.name)
             }) else { throw SwiftBackendError.invalidMetadata }
@@ -594,7 +652,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             // or change the identity checks used by actual file transfers.
             let info = try await finishTransaction { try await session.objectInfo(handle: file.id) }
             try Task.checkCancellation()
-            let fresh = try makeFile(info, handle: file.id, storageID: storageID,
+            let fresh = try await remoteFile(info, session: session, handle: file.id, storageID: storageID,
                 parent: file.parentID, path: file.parentPath, generation: connection.generation)
             guard fresh == file else { throw SwiftBackendError.staleSelection }
             if file.isThumbnailSidecar {
@@ -643,19 +701,26 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     func contents(storageID: UInt32, path: String, showHiddenFiles: Bool) async throws -> [MTPFile] {
         try await gate.run {
             try await self.contentsImpl(storageID: storageID, path: path,
-                showHiddenFiles: showHiddenFiles, allowUnavailable: false).files
+                showHiddenFiles: showHiddenFiles, mode: .strict).files
+        }
+    }
+
+    func binContents(storageID: UInt32, path: String, reuse: Bool) async throws -> [MTPFile] {
+        try await gate.run {
+            try await self.contentsImpl(storageID: storageID, path: path,
+                showHiddenFiles: true, mode: .strict, reuse: reuse).files
         }
     }
 
     func browseContents(storageID: UInt32, path: String, showHiddenFiles: Bool) async throws -> MTPDirectoryListing {
         try await gate.run {
             try await self.contentsImpl(storageID: storageID, path: path,
-                showHiddenFiles: showHiddenFiles, allowUnavailable: true)
+                showHiddenFiles: showHiddenFiles, mode: .browse)
         }
     }
 
     private func contentsImpl(storageID: UInt32, path: String, showHiddenFiles: Bool,
-                              allowUnavailable: Bool) async throws -> MTPDirectoryListing {
+                              mode: ListingMode, reuse: Bool = false) async throws -> MTPDirectoryListing {
         try RemotePath.validate(path)
         guard let connection, connection.storageIDs.contains(storageID) else {
             throw BackendSessionError.reconnectRequired
@@ -663,7 +728,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         let session = connection.session
         do {
             let directory = try await resolveDirectory(session: session, generation: connection.generation,
-                storageID: storageID, path: path, allowUnavailable: allowUnavailable)
+                storageID: storageID, path: path, mode: mode, reuse: reuse)
             let files = directory.entries.filter { showHiddenFiles || !$0.name.hasPrefix(".") }.sorted {
                 if $0.isFolder != $1.isFolder { return $0.isFolder }
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -688,7 +753,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     /// skip a handle the device explicitly reports as no longer existing.
     private func resolveDirectory(
         session: ReadSession, generation: UUID, storageID: UInt32, path: String,
-        allowUnavailable: Bool = false
+        mode: ListingMode = .resolve, reuse: Bool = false
     ) async throws -> ResolvedDirectory {
         let components = path.split(separator: "/")
         guard components.count <= 128 else { throw BackendError.invalidPath(path) }
@@ -697,26 +762,53 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         var ancestors: Set<UInt32> = []
         var unavailableCount = 0
         for component in components {
-            let listing = try await list(session: session, generation: generation, storageID: storageID,
-                parent: parent, path: parentPath, allowUnavailable: allowUnavailable)
-            unavailableCount += listing.unavailableCount
             let componentBytes = Data(component.utf8)
-            guard let folder = listing.files.first(where: {
-                Data($0.name.utf8) == componentBytes && $0.isFolder
-            }) else { throw BackendError.invalidPath(path) }
+            let folderPath = RemotePath.appending(String(component), to: parentPath)
+            // A folder found earlier needs one metadata read, not a fresh
+            // listing of every sibling.
+            if let known = try await knownFolder(session: session, generation: generation,
+                storageID: storageID, parent: parent, path: folderPath, name: componentBytes) {
+                guard ancestors.insert(known).inserted else { throw SwiftBackendError.invalidMetadata }
+                parent = known
+                parentPath = folderPath
+                continue
+            }
+            let listing = try await list(session: session, generation: generation, storageID: storageID,
+                parent: parent, path: parentPath, mode: mode == .browse ? .browse : .resolve, reuse: false)
+            unavailableCount += listing.unavailableCount
+            let matches = listing.files.filter { Data($0.name.utf8) == componentBytes && $0.isFolder }
+            guard let folder = matches.first else { throw BackendError.invalidPath(path) }
+            guard matches.count == 1 else { throw SwiftBackendError.unusableItems(parentPath) }
             guard ancestors.insert(folder.id).inserted else { throw SwiftBackendError.invalidMetadata }
             parent = folder.id
             parentPath = folder.path
         }
         let listing = try await list(session: session, generation: generation, storageID: storageID,
-            parent: parent, path: path, allowUnavailable: allowUnavailable)
+            parent: parent, path: path, mode: mode, reuse: reuse)
         return ResolvedDirectory(handle: parent, entries: listing.files,
             unavailableCount: unavailableCount + listing.unavailableCount)
     }
 
+    private func knownFolder(
+        session: ReadSession, generation: UUID, storageID: UInt32, parent: UInt32, path: String, name: Data
+    ) async throws -> UInt32? {
+        let key = DirectoryCache.FolderKey(storageID: storageID, path: Data(path.utf8))
+        guard let cache = directoryCache, cache.generation == generation,
+            let handle = cache.folders[key] else { return nil }
+        do {
+            let info = try await session.objectInfo(handle: handle)
+            if info.isDirectory, info.storageID == storageID, parentMatches(info.parent, expected: parent),
+                Data(info.filename.utf8) == name { return handle }
+        } catch let error as WireError {
+            guard case .response = error, await session.isUsable else { throw error }
+        }
+        directoryCache?.folders[key] = nil
+        return nil
+    }
+
     private func list(
         session: ReadSession, generation: UUID, storageID: UInt32, parent: UInt32, path: String,
-        allowUnavailable: Bool
+        mode: ListingMode, reuse: Bool
     ) async throws -> MTPDirectoryListing {
         let handles: [UInt32]
         do {
@@ -738,9 +830,23 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         else { throw SwiftBackendError.invalidMetadata }
         var result: [MTPFile] = []
         var unavailableCount = 0
-        var names: Set<Data> = []
+        var nameCounts: [Data: Int] = [:]
+        if directoryCache?.generation != generation { directoryCache = DirectoryCache(generation: generation) }
+        let cacheKey = DirectoryCache.ListingKey(storageID: storageID, parent: parent)
+        let pathBytes = Data(path.utf8)
+        let previous = directoryCache?.listings[cacheKey].flatMap { cached in
+            reuse && cached.path == pathBytes
+                && ContinuousClock.now - cached.readAt < DirectoryCache.lifetime ? cached : nil
+        }
+        // Age counts from the start of the oldest reused read.
+        let readAt = previous?.readAt ?? ContinuousClock.now
         for handle in handles {
             try Task.checkCancellation()
+            if let known = previous?.entries[handle] {
+                nameCounts[Data(known.name.utf8), default: 0] += 1
+                result.append(known)
+                continue
+            }
             let info: ObjectInfo
             do {
                 info = try await session.objectInfo(handle: handle)
@@ -756,19 +862,38 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                     sessionID: session.diagnosticSessionID,
                     details: .object(directory: path, storageID: storageID, parentHandle: parent,
                         objectHandle: handle, metadata: nil))
-                if case WireError.response(0x2009) = error, allowUnavailable {
+                if case WireError.response(0x2009) = error, mode == .browse {
                     unavailableCount += 1
                     continue
                 }
                 throw error
             }
-            let file = try makeFile(info, handle: handle, storageID: storageID,
-                parent: parent, path: path, generation: generation)
-            // Reject literally indistinguishable siblings; retain exact names.
-            guard names.insert(Data(file.name.utf8)).inserted else {
-                throw SwiftBackendError.invalidMetadata
+            do { try RemotePath.validateName(info.filename) } catch {
+                // Such an item cannot be addressed by a safe path.
+                if mode == .strict { throw SwiftBackendError.unusableItems(path) }
+                unavailableCount += 1
+                continue
             }
+            let file = try await remoteFile(info, session: session, handle: handle, storageID: storageID,
+                parent: parent, path: path, generation: generation)
+            nameCounts[Data(file.name.utf8), default: 0] += 1
             result.append(file)
+        }
+        // Literally indistinguishable siblings share one path. Never guess
+        // which was meant: hide or refuse them, except in conflict checks.
+        let ambiguous = Set(nameCounts.filter { $0.value > 1 }.keys)
+        if mode != .resolve, !ambiguous.isEmpty {
+            guard mode == .browse else { throw SwiftBackendError.unusableItems(path) }
+            let total = result.count
+            result.removeAll { ambiguous.contains(Data($0.name.utf8)) }
+            unavailableCount += total - result.count
+        }
+        if directoryCache?.generation == generation {
+            directoryCache?.store(.init(path: pathBytes, readAt: readAt,
+                entries: Dictionary(uniqueKeysWithValues: result.map { ($0.id, $0) })), for: cacheKey)
+            for file in result where file.isFolder && !ambiguous.contains(Data(file.name.utf8)) {
+                directoryCache?.folders[.init(storageID: storageID, path: Data(file.path.utf8))] = file.id
+            }
         }
         return MTPDirectoryListing(files: result, unavailableCount: unavailableCount)
     }
@@ -778,8 +903,26 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         return nil
     }
 
+    /// Files of 4 GiB or more need a second read for their real size. A device
+    /// that cannot provide it reports an unknown size.
+    private func remoteFile(
+        _ info: ObjectInfo, session: ReadSession, handle: UInt32, storageID: UInt32, parent: UInt32,
+        path: String, generation: UUID
+    ) async throws -> MTPFile {
+        var size: Int64?
+        if !info.isDirectory, info.byteCount == nil,
+            connection?.operations.contains(ReadSession.getObjectPropertyValueCode) == true {
+            do { size = Int64(exactly: try await session.objectSize(handle: handle)) }
+            catch let error as WireError {
+                guard case .response = error, await session.isUsable else { throw error }
+            }
+        }
+        return try makeFile(info, size: size, handle: handle, storageID: storageID,
+            parent: parent, path: path, generation: generation)
+    }
+
     private func makeFile(
-        _ info: ObjectInfo, handle: UInt32, storageID: UInt32, parent: UInt32,
+        _ info: ObjectInfo, size: Int64? = nil, handle: UInt32, storageID: UInt32, parent: UInt32,
         path: String, generation: UUID
     ) throws -> MTPFile {
         guard info.storageID == storageID,
@@ -788,7 +931,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         do { try RemotePath.validateName(info.filename) } catch { throw SwiftBackendError.invalidMetadata }
         return MTPFile(
             sessionID: generation,
-            size: info.isDirectory ? 0 : info.byteCount.map { Int64($0) } ?? -1,
+            size: info.isDirectory ? 0 : info.byteCount.map { Int64($0) } ?? size ?? -1,
             isFolder: info.isDirectory,
             dateAdded: info.modificationDate.isEmpty ? info.captureDate : info.modificationDate,
             name: info.filename, path: RemotePath.appending(info.filename, to: path),
@@ -816,10 +959,6 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
         do {
             try RemotePath.validate(directory)
             let sourceSize = try LocalFileIO.sourceSize(source)
-            guard sourceSize >= 0, sourceSize <= Int64(UInt32.max) - 13 else {
-                throw UploadError.rejected(
-                    "This file is too large for an ordinary MTP upload. Extended-length uploads are not supported yet.")
-            }
             let name = source.lastPathComponent
             try RemotePath.validateName(name)
             guard name.utf16.count <= 254 else {
@@ -835,24 +974,30 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             guard connection.operations.contains(WriteOperation.sendObjectInfo.rawValue),
                 connection.operations.contains(WriteOperation.sendObject.rawValue)
             else { throw UploadError.unsupportedBackend }
+            if let limit = await maximumUploadFileSize(for: storageID), sourceSize > limit {
+                throw UploadError.tooLarge
+            }
 
             let target = try await finishTransaction {
-                try await self.resolveDirectory(
-                    session: session, generation: generation, storageID: storageID, path: directory)
+                try await self.resolveDirectory(session: session, generation: generation,
+                    storageID: storageID, path: directory, reuse: true)
             }
             let key = RemotePath.collisionKey(name)
             guard !target.entries.contains(where: { RemotePath.collisionKey($0.name) == key }) else {
                 return .skippedExisting
             }
+            try await requireFreeSpace(sourceSize, session: session, storageID: storageID)
             try Task.checkCancellation()
             let reader = try UploadFileReader(source: source, expectedSize: sourceSize)
+            // A ranged upload creates an empty object, then fills it.
+            let ranged = await supportsUploadCancellation(to: storageID)
             let info = try ObjectInfo.uploadFile(
-                storageID: storageID, parent: target.handle, size: UInt64(sourceSize),
+                storageID: storageID, parent: target.handle, size: ranged ? 0 : UInt64(sourceSize),
                 filename: name, modificationDate: reader.modificationDate)
             progress(
                 TransferProgress(fileName: name, bytesTransferred: 0, totalBytes: sourceSize))
             invokedRemoteWrite = true
-            let ranged = await supportsUploadCancellation(to: storageID)
+            forgetMetadata(of: target.handle)
             diagnostics?.record(.uploadStrategy,
                 operation: ranged ? ReadSession.sendPartialObjectCode : WriteOperation.sendObject.rawValue,
                 requestedBytes: ranged ? Int(ReadSession.maximumPartialObjectBytes) : nil)
@@ -860,14 +1005,12 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             if ranged {
                 // A framed creation rejection leaves the session usable. Track
                 // the new object only once creation succeeds, before editing.
-                let empty = try ObjectInfo.uploadFile(storageID: info.storageID,
-                    parent: info.parent, size: 0, filename: info.filename,
-                    modificationDate: info.modificationDate)
                 created = try await finishTransaction {
-                    try await session.uploadObject(info: empty, read: { _ in Data() })
+                    try await session.uploadObject(info: info, read: { _ in Data() })
                 }
                 objectMayExist = true
-                try await RangedUpload.send(session: session, created: created, info: info, reader: reader,
+                try await RangedUpload.send(session: session, created: created, info: info,
+                    size: UInt64(sourceSize), reader: reader,
                     existingHandles: Set(target.entries.map(\.id)), diagnostics: diagnostics, progress: progress)
             } else {
                 created = try await session.uploadObject(
@@ -884,11 +1027,12 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             guard confirmed.storageID == storageID,
                 parentMatches(confirmed.parent, expected: target.handle),
                 Data(confirmed.filename.utf8) == Data(name.utf8),
-                !confirmed.isDirectory, confirmed.byteCount == UInt64(sourceSize)
+                !confirmed.isDirectory
             else { throw SwiftBackendError.invalidMetadata }
-            let uploaded = try makeFile(
-                confirmed, handle: created.handle, storageID: storageID,
+            let uploaded = try await remoteFile(
+                confirmed, session: session, handle: created.handle, storageID: storageID,
                 parent: target.handle, path: directory, generation: generation)
+            guard uploaded.size == sourceSize else { throw SwiftBackendError.invalidMetadata }
             return .uploadedVerified(uploaded)
         } catch {
             if invokedRemoteWrite { rememberReadOnlyStorage(error, session: activeSession, storageID: storageID) }
@@ -954,7 +1098,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             }
 
             let target = try await resolveDirectory(
-                session: session, generation: generation, storageID: storageID, path: parentPath)
+                session: session, generation: generation, storageID: storageID, path: parentPath, reuse: true)
             let key = RemotePath.collisionKey(name)
             guard !target.entries.contains(where: { RemotePath.collisionKey($0.name) == key }) else {
                 return .skippedExisting
@@ -963,6 +1107,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
             let info = try ObjectInfo.uploadDirectory(
                 storageID: storageID, parent: target.handle, filename: name)
             invokedRemoteWrite = true
+            forgetMetadata(of: target.handle)
             let created = try await session.createDirectory(info: info)
             objectMayExist = true
             let confirmed = try await session.objectInfo(handle: created.handle)
@@ -977,6 +1122,21 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                 error, session: activeSession, objectMayExist: objectMayExist)
             if !invokedRemoteWrite { throw UploadPreflightFailure(failure) }
             throw failure
+        }
+    }
+
+    /// Filling a device mid-file would leave a partial upload behind. The value
+    /// is advisory: an unknown size or a refused query never blocks an upload.
+    private func requireFreeSpace(_ size: Int64, session: ReadSession, storageID: UInt32) async throws {
+        guard size > 0 else { return }
+        do {
+            let info = try await finishTransaction { try await session.storageInfo(storageID: storageID) }
+            guard info.maxCapacity > 0, info.maxCapacity != UInt64.max,
+                info.freeSpaceInBytes <= info.maxCapacity,
+                UInt64(size) > info.freeSpaceInBytes else { return }
+            throw UploadError.notEnoughSpace(needed: size, available: Int64(clamping: info.freeSpaceInBytes))
+        } catch let error as WireError {
+            guard case .response = error, await session.isUsable else { throw error }
         }
     }
 
@@ -1062,26 +1222,32 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                 }
                 try RemotePath.validateName(file.name)
                 try RemotePath.validate(file.parentPath)
-                guard file.size >= 0, file.size <= Int64(UInt32.max) - 13 else {
+                guard file.size >= 0, file.size <= Self.ordinarySizeLimit
+                    || connection.operations.contains(ReadSession.getPartialObject64Code) else {
                     throw SwiftBackendError.unsupportedSize
                 }
             }
             for file in files {
                 try Task.checkCancellation()
                 let info = try await session.objectInfo(handle: file.id)
-                let fresh = try makeFile(
-                    info, handle: file.id, storageID: storageID,
+                let fresh = try await remoteFile(
+                    info, session: session, handle: file.id, storageID: storageID,
                     parent: file.parentID, path: file.parentPath, generation: generation)
                 guard fresh == file else { throw SwiftBackendError.staleSelection }
                 let sink = try DownloadFileSink(
                     url: destination.appendingPathComponent(file.name), expectedSize: file.size,
                     name: file.name, progress: progress)
                 do {
-                    let ranged = connection.operations.contains(ReadSession.getPartialObjectCode)
+                    let large = file.size > Self.ordinarySizeLimit
+                    let ranged = large || connection.operations.contains(ReadSession.getPartialObjectCode)
                     diagnostics?.record(.downloadStrategy,
-                        operation: ranged ? ReadSession.getPartialObjectCode : 0x1009,
+                        operation: large ? ReadSession.getPartialObject64Code
+                            : ranged ? ReadSession.getPartialObjectCode : 0x1009,
                         requestedBytes: ranged ? Int(ReadSession.maximumPartialObjectBytes) : nil)
-                    if ranged {
+                    if file.size == 0 {
+                        // Nothing to read, and some devices mishandle a
+                        // zero-length read. The metadata check above suffices.
+                    } else if ranged {
                         try await downloadRanges(session: session, file: file, sink: sink)
                         // Recheck the source before publishing a file assembled
                         // across transactions. A changed object is discarded.
@@ -1093,7 +1259,7 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
                             try sink.append($0)
                         }
                     }
-                    try sink.finish()
+                    try sink.finish(modified: DeviceDate.parse(file.dateAdded))
                 } catch {
                     sink.discard()
                     throw error
@@ -1108,20 +1274,25 @@ actor SwiftMTPBackend: MTPFolderUploadBackend, MTPFreshSessionBackend, MTPBinBac
     }
 
     private func downloadRanges(session: ReadSession, file: MTPFile, sink: DownloadFileSink) async throws {
-        var offset: UInt32 = 0
+        let size = UInt64(file.size)
+        let large = file.size > Self.ordinarySizeLimit
+        var offset: UInt64 = 0
         repeat {
             try Task.checkCancellation()
             let start = offset
-            let count = min(ReadSession.maximumPartialObjectBytes, UInt32(file.size) - start)
+            let count = UInt32(min(UInt64(ReadSession.maximumPartialObjectBytes), size - start))
             // This unstructured task inherits diagnostic context but not parent
             // cancellation. Always await its complete data + response before
             // observing Cancel; at most this one 1 MiB range remains in flight.
-            let range = Task { try await session.partialObject(handle: file.id, offset: start, count: count) }
+            let range = Task {
+                large ? try await session.partialObject64(handle: file.id, offset: start, count: count)
+                    : try await session.partialObject(handle: file.id, offset: UInt32(start), count: count)
+            }
             let data = try await range.value
             try Task.checkCancellation()
             try sink.append(data)
-            offset += count
-        } while offset < UInt32(file.size)
+            offset += UInt64(count)
+        } while offset < size
     }
 
     private func sessionFailure(_ session: ReadSession) async -> BackendSessionError {

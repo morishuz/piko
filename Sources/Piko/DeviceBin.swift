@@ -6,17 +6,80 @@ import Foundation
 actor DeviceBin {
     private let backend: any MTPBinBackend
     private let gate = OperationGate()
+    /// Only changed inside `gate`, so one operation's choice cannot leak.
+    private var reusesListings = false
+    /// Sessions in which both move directions were already proven to work.
+    private var movesProven: Set<String> = []
+    /// Bin folders already checked for `.nomedia`, per connection.
+    private var noMediaChecked: Set<String> = []
     init(backend: any MTPBinBackend) { self.backend = backend }
 
+    private func reusingListings<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
+        reusesListings = true
+        defer { reusesListings = false }
+        return try await operation()
+    }
+
+    struct Summary: Sendable {
+        let roots: [String]
+        /// 0 when the Bin is visibly empty; nil until `count` has run.
+        let count: Int?
+    }
+    /// The badge shows "99+" from here on; counting further only costs time.
+    static let countLimit = 100
+
+    /// Finds an existing Bin without creating or reading into it, so
+    /// connecting stays quick. `count` fills in the number afterwards.
+    func find(storageID: UInt32) async throws -> Summary {
+        try await gate.run {
+            let roots = try await self.binRoots(storageID)
+            for root in roots where try await self.entries(storageID, root)
+                .contains(where: { !BinLayout.isHousekeeping($0.name) }) {
+                return Summary(roots: roots, count: nil)
+            }
+            return Summary(roots: roots, count: 0)
+        }
+    }
+
+    /// Counts binned items, at most `countLimit`. It checks only whether each
+    /// entry still holds its item, not its restore record; opening the Bin
+    /// gives the verified list.
+    func count(storageID: UInt32, roots: [String]) async throws -> Int {
+        try await gate.run {
+            var count = 0
+            for root in roots {
+                for entry in try await self.entries(storageID, root) where !BinLayout.isHousekeeping(entry.name) {
+                    guard count < Self.countLimit else { return count }
+                    if try await self.holdsItem(storageID, entry) { count += 1 }
+                }
+            }
+            return count
+        }
+    }
+
+    /// A restored entry keeps its notes but has an empty Files folder.
+    /// Anything that is not a recognisable entry counts, as it does when listed.
+    private func holdsItem(_ storageID: UInt32, _ entry: MTPFile) async throws -> Bool {
+        guard entry.isFolder else { return true }
+        do {
+            guard let payload = try await entries(storageID, entry.path)
+                .first(where: { $0.isFolder && $0.name == BinLayout.payloadName }) else { return true }
+            return try await !entries(storageID, payload.path).isEmpty
+        } catch {
+            if BackendSessionError.from(error) != nil { throw error }
+            return true
+        }
+    }
+
     func trash(storageID: UInt32, file: MTPFile) async throws {
-        try await gate.run { try await self.trashImpl(storageID: storageID, file: file) }
+        try await gate.run { try await self.reusingListings { try await self.trashImpl(storageID: storageID, file: file) } }
     }
 
     func restore(storageID: UInt32, entry: MTPFile, expectedItem: BinListing.Item? = nil) async throws {
         try await gate.run { try await self.restoreImpl(storageID: storageID, entry: entry, expectedItem: expectedItem) }
     }
 
-    /// Connection-time preparation performs no moves and never touches user files.
+    /// Creates the Bin when something is first moved to it. Performs no moves and never touches user files.
     func prepare(storageID: UInt32) async throws -> BinListing {
         try await gate.run {
             var roots = try await self.binRoots(storageID)
@@ -34,6 +97,7 @@ actor DeviceBin {
                 // Failed preparation leaves its own directory for inspection, never deletes it.
                 try await self.putVerified(JSONEncoder().encode(marker), name: BinLayout.markerName,
                     storageID: storageID, directory: root)
+                await self.addNoMedia(storageID, root: root, session: nil)
                 roots = [root]
             }
             return try await self.listing(storageID, roots: roots)
@@ -72,7 +136,7 @@ actor DeviceBin {
         var managed: [MTPFile] = []
         for root in roots {
             for entry in try await entries(storageID, root) {
-                if entry.name == BinLayout.markerName { continue }
+                if BinLayout.isHousekeeping(entry.name) { continue }
                 do {
                     let inspected = try await inspectEntry(storageID, entry, identity: identity, roots: roots)
                     managed.append(entry)
@@ -96,7 +160,7 @@ actor DeviceBin {
             guard await self.backend.supportsBinDeletion(storageID: storageID) else { throw BinError.unsupported }
             let roots = try await self.binRoots(storageID)
             guard let location = roots.first(where: { file.path != $0 && BinLayout.contains(file.path, in: $0) }),
-                file.path != RemotePath.appending(BinLayout.markerName, to: location) else { throw BinError.invalidEntry }
+                !BinLayout.isHousekeeping(file.name) || file.parentPath != location else { throw BinError.invalidEntry }
             if let expectedItem {
                 guard expectedItem.entry == file else { throw BinError.changed }
             }
@@ -110,8 +174,10 @@ actor DeviceBin {
                         inspected.record.originalPath == expectedItem.originalPath else { throw BinError.changed }
                 }
             }
-            var remaining = 100_000
-            try await self.deleteTree(storageID, file, root: location, depth: 0, remaining: &remaining)
+            try await self.reusingListings {
+                var remaining = 100_000
+                try await self.deleteTree(storageID, file, root: location, depth: 0, remaining: &remaining)
+            }
         }
     }
 
@@ -139,7 +205,7 @@ actor DeviceBin {
     }
 
     private func entries(_ storageID: UInt32, _ path: String) async throws -> [MTPFile] {
-        try await backend.contents(storageID: storageID, path: path, showHiddenFiles: true)
+        try await backend.binContents(storageID: storageID, path: path, reuse: reusesListings)
     }
 
     private func directoryExists(_ storageID: UInt32, _ parent: String, _ name: String) async throws -> Bool {
@@ -194,17 +260,23 @@ actor DeviceBin {
         """
         try await putVerified(Data(note.utf8), name: "Restore-info.txt",
             storageID: storageID, directory: entryPath)
-        // Exercise both directions with our own tiny file before touching the selection.
-        let probe = try await putVerified(Data("Piko move compatibility check. Safe to remove manually.\n".utf8),
-            name: "Move-check.txt", storageID: storageID, directory: entryPath)
-        let movedProbe = try await backend.move(storageID: storageID, file: probe, to: payload)
-        let returnedProbe = try await backend.move(storageID: storageID, file: movedProbe, to: entryPath)
-        // A recovered probe may belong to a new session. Leave user data
-        // untouched until the user selects it again from a refreshed listing.
-        guard returnedProbe.sessionID == file.sessionID else { throw BinError.preparationSessionChanged }
+        // Exercise both directions, once per connection, with our own tiny file before touching the selection.
+        let session = "\(storageID)/\(file.sessionID?.uuidString ?? "")"
+        if !movesProven.contains(session) {
+            let probe = try await putVerified(Data("Piko move compatibility check. Safe to remove manually.\n".utf8),
+                name: "Move-check.txt", storageID: storageID, directory: entryPath)
+            let movedProbe = try await backend.move(storageID: storageID, file: probe, to: payload)
+            let returnedProbe = try await backend.move(storageID: storageID, file: movedProbe, to: entryPath)
+            // A recovered probe may belong to a new session. Leave user data
+            // untouched until the user selects it again from a refreshed listing.
+            guard returnedProbe.sessionID == file.sessionID else { throw BinError.preparationSessionChanged }
+            movesProven.insert(session)
+        }
         guard try await entries(storageID, payload).isEmpty else { throw BinError.changed }
         // All recovery data is durable on the responder before this call.
         _ = try await backend.move(storageID: storageID, file: file, to: payload)
+        // Only after the user's item is safely in the Bin.
+        await addNoMedia(storageID, root: root, session: file.sessionID)
     }
 
     private func restoreImpl(storageID: UInt32, entry: MTPFile, expectedItem: BinListing.Item?) async throws {
@@ -254,6 +326,26 @@ actor DeviceBin {
         return (record, file)
     }
 
+    /// Keeps binned photos and videos out of the phone's galleries. Bins made
+    /// by earlier versions get the file the next time something is binned.
+    /// Strictly best effort: it never fails or blocks a Bin operation. A lost
+    /// connection is noticed, and recovered, by the next operation.
+    private func addNoMedia(_ storageID: UInt32, root: String, session: UUID?) async {
+        let key = "\(session?.uuidString ?? "")/\(storageID)\(root)"
+        guard session == nil || !noMediaChecked.contains(key) else { return }
+        noMediaChecked.insert(key)
+        guard let existing = try? await entries(storageID, root),
+            !existing.contains(where: { RemotePath.collisionKey($0.name) == RemotePath.collisionKey(BinLayout.noMediaName) })
+        else { return }
+        // An empty file has nothing worth reading back.
+        let temporary = try? temporaryDirectory()
+        guard let temporary else { return }
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let local = temporary.appendingPathComponent(BinLayout.noMediaName)
+        guard (try? Data().write(to: local)) != nil else { return }
+        _ = try? await backend.upload(storageID: storageID, source: local, to: root, progress: { _ in })
+    }
+
     @discardableResult
     private func putVerified(_ data: Data, name: String, storageID: UInt32, directory: String) async throws -> MTPFile {
         let temporary = try temporaryDirectory()
@@ -289,6 +381,9 @@ actor DeviceBin {
 }
 
 extension MTPBinBackend {
+    func binContents(storageID: UInt32, path: String, reuse: Bool) async throws -> [MTPFile] {
+        try await contents(storageID: storageID, path: path, showHiddenFiles: true)
+    }
     func supportsBinDeletion(storageID: UInt32) async -> Bool { false }
     func deleteBinItem(storageID: UInt32, file: MTPFile, within root: String) async throws { throw BinError.unsupported }
 

@@ -231,7 +231,7 @@ struct RemoteTransferTests {
         #expect(await backend.downloads == 0)
         #expect(await backend.uploads == 0)
         #expect(job.results.map(\.outcome) == [.moved, .skipped])
-        #expect(device.browser.transferConfirmation?.contains("1 conflicts skipped") == true)
+        #expect(device.browser.transferConfirmation?.contains("1 skipped because the name is already in use") == true)
         await manager.prepareToQuit()
     }
 

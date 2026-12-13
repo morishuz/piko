@@ -18,11 +18,10 @@ enum RangedUpload {
     ]
 
     static func send(
-        session: ReadSession, created: ObjectCreationResult, info: ObjectInfo, reader: UploadFileReader,
+        session: ReadSession, created: ObjectCreationResult, info: ObjectInfo, size: UInt64, reader: UploadFileReader,
         existingHandles: Set<UInt32>, diagnostics: DiagnosticLog?,
         progress: @escaping ProgressHandler
     ) async throws {
-        guard let size = info.byteCount else { throw WireError.sizeLimit }
         // The caller has completed creation. Validate before handling Cancel so
         // cancellation can clean up only this newly created empty object.
         // Never open or delete a pre-existing object, including a reused handle.
@@ -102,7 +101,11 @@ enum RangedUpload {
         guard actual.storageID == info.storageID, sameParent(actual.parent, info.parent),
             Data(actual.filename.utf8) == Data(info.filename.utf8),
             expectedFormat == nil || actual.format == expectedFormat,
-            !actual.isDirectory, actual.byteCount == size else { throw SwiftBackendError.invalidMetadata }
+            !actual.isDirectory else { throw SwiftBackendError.invalidMetadata }
+        let actualSize: UInt64
+        if let reported = actual.byteCount { actualSize = reported }
+        else { actualSize = try await session.objectSize(handle: handle) }
+        guard actualSize == size else { throw SwiftBackendError.invalidMetadata }
         // Android derives this from the filename, so it may differ from the
         // generic format requested during creation. Retain it for cleanup checks.
         return actual

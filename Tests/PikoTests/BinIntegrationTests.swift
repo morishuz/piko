@@ -272,7 +272,9 @@ struct BinIntegrationTests {
         let model = DeviceBrowserModel(client: SwiftMTPBackend { device })
         await model.connectAndLoad()
         #expect(!model.canOpenBin)
-        #expect(!model.canUpload)
+        // Mode 2 supports uploads but not moves: no Bin, yet uploads still work.
+        #expect(model.canUpload == (mode == 2))
+        #expect(!model.canDropIntoBin)
         let before = await device.snapshot().commands.count
         model.openBin()
         try await Task.sleep(for: .milliseconds(10))
@@ -281,15 +283,15 @@ struct BinIntegrationTests {
         #expect(await device.snapshot().commands.count == before)
     }
 
-    @MainActor @Test func connectionPreparesEmptyBinBeforeEnablingDrops() async throws {
+    @MainActor @Test func firstDeletionCreatesTheBin() async throws {
         let device = try device()
         let model = DeviceBrowserModel(client: SwiftMTPBackend { device })
         await model.connectAndLoad()
         let file = try #require(model.files.first)
         model.replaceSelection([file.id])
-        #expect(model.binExists == true)
-        #expect(model.canOpenBin)
-        #expect(model.binCount == 0)
+        #expect(model.binExists == false)
+        #expect(!model.canOpenBin)
+        #expect(await device.snapshot().writeOperationCommands.isEmpty)
         let drag = RemoteDragItem(browserID: model.browserDragID, handle: file.id)
         #expect(model.canDropIntoBin)
         #expect(model.canAcceptBinDrop([drag]))
@@ -417,7 +419,7 @@ struct BinIntegrationTests {
         try await bin.trash(storageID: 1, file: photo)
         let entry = try #require(try await listing(backend, BinLayout.root).first { $0.isFolder })
         try await bin.permanentlyDelete(storageID: 1, file: entry)
-        #expect(try await listing(backend, BinLayout.root).map(\.name) == [BinLayout.markerName])
+        #expect(try await listing(backend, BinLayout.root).map(\.name).filter { $0 != BinLayout.noMediaName } == [BinLayout.markerName])
         #expect(try await listing(backend, "/").contains { $0.name == "keep.jpg" })
         #expect(await device.snapshot().commands.filter { $0 == 0x100B }.count == 6)
         let documents = try #require(try await listing(backend, "/").first { $0.path == BinLayout.root })
@@ -541,7 +543,7 @@ struct BinIntegrationTests {
         #expect(model.transferConfirmation == nil)
         #expect(model.operationError == nil)
         #expect(!model.canEmptyBin)
-        #expect(try await listing(backend, BinLayout.root).map(\.name) == [BinLayout.markerName])
+        #expect(try await listing(backend, BinLayout.root).map(\.name).filter { $0 != BinLayout.noMediaName } == [BinLayout.markerName])
         #expect(try await listing(backend, "/").contains { $0.name == "keep.jpg" })
     }
 
@@ -597,13 +599,13 @@ struct BinIntegrationTests {
         let backend = SwiftMTPBackend { device }
         let model = DeviceBrowserModel(client: backend)
         await model.connectAndLoad()
+        await model.performBinAction(files: model.files, action: .trash)
         #expect(model.isConnected)
         #expect(model.files.map(\.name) == ["photo.jpg"])
         #expect(model.binExists == false && model.binCount == nil)
-        #expect(!model.canOpenBin && !model.canDropIntoBin && !model.canUpload)
+        #expect(!model.canOpenBin && !model.canDropIntoBin)
         #expect(!model.canDelete(model.files))
-        #expect(model.storageWriteCapabilities[1]?.move == false)
-        #expect(model.writeRestriction != nil)
+        #expect(model.binIssue != nil)
         model.selectAll()
         #expect(model.canDownload)
         let writes = await device.snapshot().writeOperationCommands
@@ -613,8 +615,8 @@ struct BinIntegrationTests {
         await model.disconnectAndReset()
         await device.prepareReconnect()
         await model.connectAndLoad()
-        #expect(model.isConnected && model.canUpload && model.canOpenBin)
-        #expect(model.binCount == 0 && model.writeRestriction == nil)
+        #expect(model.isConnected && model.canUpload && model.canDropIntoBin)
+        #expect(model.binCount == 0 && model.binIssue == nil)
     }
 
     @MainActor private func waitForPath(_ path: String, in model: DeviceBrowserModel) async throws {
@@ -671,9 +673,9 @@ struct BinIntegrationTests {
         model.selectStorage(1)
         try await waitForPath("/", in: model)
         await model.load(path: "/Normal")
+        // An ordinary folder behaves the same as the Bin: back to the top.
         model.selectStorage(1)
-        await Task.yield()
-        #expect(model.currentPath == "/Normal" && !model.isLoadingDirectory)
+        try await waitForPath("/", in: model)
         await model.disconnectAndReset()
     }
 

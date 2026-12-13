@@ -139,7 +139,7 @@ final class TransferCoordinator: ObservableObject {
                     continue
                 }
                 let staging = try output.makeStagingDirectory()
-                defer { try? FileManager.default.removeItem(at: staging) }
+                defer { TemporaryFolders.shared.remove(staging) }
                 let handler = beginProgress(
                     fileName: item.file.name, source: item.file.path,
                     totalBytes: item.file.size >= 0 ? item.file.size : nil)
@@ -251,7 +251,7 @@ final class TransferCoordinator: ObservableObject {
                     }
                     if result == .skippedExisting {
                         let conflict = TransferResult.Outcome.uploadConflict(
-                            "An item named \"\(source.lastPathComponent)\" already exists on the device. The folder tree was not merged.")
+                            "Something with this name is already there, so this folder wasn't added.")
                         results.append(TransferResult(source: source.path, outcome: conflict))
                         blockedSubtrees[item.components] = conflict
                     } else {
@@ -262,12 +262,10 @@ final class TransferCoordinator: ObservableObject {
                     continue
                 }
                 if let plannedSize = item.plannedFileSize,
-                    let maximumSize = backend.maximumUploadFileSize,
+                    let maximumSize = await backend.maximumUploadFileSize(for: storageID),
                     plannedSize > maximumSize
                 {
-                    throw UploadError.rejected(
-                        "This file is too large for an ordinary MTP upload. Extended-length uploads are not supported yet."
-                    )
+                    throw UploadError.tooLarge
                 }
                 isPlanning = true
                 // Snapshot outside the main actor. The backend gets an immutable private
@@ -295,7 +293,7 @@ final class TransferCoordinator: ObservableObject {
                         TransferResult(
                             source: source.path,
                             outcome: .uploadConflict(
-                                "An item named \"\(source.lastPathComponent)\" already exists on the device. Nothing was uploaded.")))
+                                "A file with this name is already there.")))
                     continue
                 }
                 if case .uploadedVerified(let uploaded) = disposition {
@@ -333,7 +331,7 @@ final class TransferCoordinator: ObservableObject {
                             source: source.path,
                             outcome: .uploadCancelled(reportedError as? UploadError == .cancelledAndRemoved
                                 ? reportedError.localizedDescription
-                                : "Cancelled cleanly at the MTP/USB layer. A partial or complete item may remain on the device; inspect it before retrying the same name.",
+                                : "Cancelled. Part of the file may be left on the device, so check it before trying again.",
                                 requiresInspection: reportedError as? UploadError == .cancelledSessionRecovered
                             )))
                     stopRequested = true

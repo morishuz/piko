@@ -17,15 +17,19 @@ struct BinPreparationTests {
         let backend = DemoBackend(fileCount: 0, delay: .zero)
         _ = try await backend.connect()
         _ = try await backend.createUploadDirectory(storageID: 1, parent: "/", name: name)
+        _ = try await backend.createUploadDirectory(storageID: 1, parent: "/", name: "Scrap")
         let model = DeviceBrowserModel(client: backend)
         await model.connectAndLoad()
+        // Connecting never creates a Bin; the first deletion does.
+        #expect(model.binReadiness[1]?.roots.isEmpty == true && !model.canOpenBin && model.canUpload)
+        await model.performBinAction(files: model.files.filter { $0.name == "Scrap" }, action: .trash)
         let root = try #require(model.binReadiness[1]?.roots.first)
         #expect(root.hasPrefix("/Piko Bin-"))
         #expect(BinLayout.isCandidateRoot(root))
         #expect(model.files.contains { $0.name == name })
         #expect(!model.files.contains { $0.path == root })
         #expect(try await files(backend, "/" + name).isEmpty)
-        #expect(model.binCount == 0 && model.canOpenBin && model.canUpload)
+        #expect(model.binCount == 1 && model.canOpenBin && model.canUpload)
         #expect(!model.isBinPath("/" + name))
         let unowned = try #require(model.files.first { $0.name == name })
         #expect(model.canDelete([unowned]))
@@ -37,15 +41,17 @@ struct BinPreparationTests {
         #expect(try await files(backend).filter { BinLayout.isCandidateRoot($0.path) }.count == (name == "Piko Bin" ? 2 : 1))
     }
 
-    @Test func markerFailureBlocksEveryWriteWithoutMovingUserFiles() async throws {
+    @Test func markerFailureBlocksTheBinWithoutMovingUserFiles() async throws {
         let backend = DemoBackend(fileCount: 2, delay: .zero,
             uploadFailures: [BinLayout.markerName: .permissionDenied])
         let model = DeviceBrowserModel(client: backend)
         await model.connectAndLoad()
-        #expect(model.isConnected && !model.canUpload && !model.canOpenBin)
-        #expect(model.binCount == nil && model.writeRestriction != nil)
-        #expect(model.storageWriteCapabilities[1]?.move == false)
+        #expect(model.isConnected && model.canUpload && !model.canOpenBin && model.binIssue == nil)
         await model.load(path: "/Demo Files")
+        await model.performBinAction(files: model.files, action: .trash)
+        #expect(model.operationError?.contains("nothing was moved") == true)
+        #expect(model.binCount == nil && model.binIssue != nil)
+        #expect(model.canUpload && model.storageWriteCapabilities[1]?.move == true)
         model.selectAll()
         #expect(model.canDownload && !model.canDelete(model.files))
         #expect(!model.canDropIntoBin)
@@ -68,13 +74,15 @@ struct BinPreparationTests {
         await wire.configureFault(reject: rejectedOperation, rejectionCode: 0x200C)
         let before = await wire.snapshot().writeOperationCommands
         await model.connectAndLoad()
-        #expect(model.canOpenBin && model.binCount == 1)
+        #expect(model.canOpenBin)
+        for _ in 0..<2000 where model.binCount == nil { try await Task.sleep(for: .milliseconds(1)) }
+        #expect((model.binCount ?? 0) > 0)
         #expect(await wire.snapshot().writeOperationCommands == before)
         await model.load(path: BinLayout.overview)
         #expect(model.canEmptyBin)
         await model.performBinAction(files: try #require(model.binListing).entries, action: .delete, emptying: true)
         #expect(model.operationError == nil && model.binCount == 0)
-        #expect(try await files(backend, BinLayout.root).map(\.name) == [BinLayout.markerName])
+        #expect(try await files(backend, BinLayout.root).map(\.name).filter { $0 != BinLayout.noMediaName } == [BinLayout.markerName])
         await model.load(path: "/")
         #expect(model.canOpenBin)
     }
@@ -99,20 +107,21 @@ struct BinPreparationTests {
         #expect(model.canDelete(model.files) && !model.canRestore)
         await model.performBinAction(files: model.files, action: .delete)
         #expect(model.files.isEmpty && model.binCount == 0)
-        #expect(try await files(backend, BinLayout.root).map(\.name) == [BinLayout.markerName])
+        #expect(try await files(backend, BinLayout.root).map(\.name).filter { $0 != BinLayout.noMediaName } == [BinLayout.markerName])
     }
 
-    @Test func missingMarkerMakesCountUnknownAndBlocksWritesUntilReconnect() async throws {
+    @Test func missingMarkerForgetsTheBinAndTheNextDeletionMakesAnother() async throws {
         let backend = DemoBackend(fileCount: 0, delay: .zero)
+        _ = try await backend.connect()
+        _ = try await DeviceBin(backend: backend).prepare(storageID: 1)
+        _ = try await backend.createUploadDirectory(storageID: 1, parent: "/", name: "Scrap")
         let model = DeviceBrowserModel(client: backend)
         await model.connectAndLoad()
-        let marker = try #require(try await files(backend, BinLayout.root).first)
+        let marker = try #require(try await files(backend, BinLayout.root).first { $0.name == BinLayout.markerName })
         _ = try await backend.move(storageID: 1, file: marker, to: "/")
         await model.load(path: BinLayout.overview)
-        #expect(!model.canOpenBin && !model.canUpload && model.binCount == nil)
-        #expect(model.writeRestriction != nil)
-        await model.disconnectAndReset()
-        await model.connectAndLoad()
+        #expect(!model.canOpenBin && model.canUpload && model.currentPath == "/")
+        await model.performBinAction(files: model.files.filter { $0.name == "Scrap" }, action: .trash)
         #expect(model.binReadiness[1]?.roots.first?.hasPrefix("/Piko Bin-") == true)
         #expect(model.files.contains { $0.path == BinLayout.root })
     }
@@ -124,12 +133,10 @@ struct BinPreparationTests {
         #expect(model.isConnected && model.canUpload)
         #expect(model.storageWriteCapabilities[1]?.upload == true)
         #expect(model.storageWriteCapabilities[1]?.move == true)
-        #expect(model.storageWriteCapabilities[2]?.upload == false)
-        #expect(model.storageWriteCapabilities[2]?.move == false)
-        #expect(model.binReadiness[2]?.count == nil)
+        #expect(model.binReadiness[1]?.ready == true && model.binReadiness[2]?.ready == true)
     }
 
-    @Test func blockedDeviceCanStillCopyOutButCannotReceiveOrMove() async throws {
+    @Test func deviceWithoutABinCanStillCopyOutAndMove() async throws {
         let source = DemoBackend(fileCount: 2, delay: .zero, uploadFailures: ["Piko Bin": .permissionDenied])
         let destination = DemoBackend(fileCount: 0, delay: .zero)
         let found = [DiscoveredDevice(id: "a", name: "Source"), DiscoveredDevice(id: "b", name: "Destination")]
@@ -142,8 +149,7 @@ struct BinPreparationTests {
         let file = try #require(a.browser.files.first { !$0.isFolder })
         manager.beginRemoteDrag(device: a, files: [file], browserID: a.browser.browserDragID)
         let tokens = try #require(manager.dragSelection).tokens
-        #expect(manager.remoteRequest(tokens, to: a, storageID: 1, directory: "/") == nil)
+        #expect(manager.remoteRequest(tokens, to: a, storageID: 1, directory: "/")?.operation == .move)
         #expect(manager.remoteRequest(tokens, to: b, storageID: 1, directory: "/")?.operation == .copy)
-        #expect(!a.browser.canOpenBin && b.browser.canOpenBin)
     }
 }

@@ -176,8 +176,8 @@ enum UploadPlan {
         let roots = try sources.map { source -> (URL, UploadSourceIdentity) in
             guard source.isFileURL else { throw UploadError.unsupportedSource }
             let url = source.standardizedFileURL
-            let identity = try UploadSourceIdentity.capture(at: url)
-            return (url, identity)
+            do { return (url, try UploadSourceIdentity.capture(at: url)) }
+            catch UploadError.unsupportedSource { throw UploadError.unsupportedItem(url.lastPathComponent) }
         }
 
         func visit(
@@ -189,12 +189,14 @@ enum UploadPlan {
                 throw TransferError.treeLimit
             }
             try RemotePath.validateName(source.lastPathComponent)
-            let identity = try UploadSourceIdentity.capture(at: source)
+            let identity: UploadSourceIdentity
+            do { identity = try UploadSourceIdentity.capture(at: source) }
+            catch UploadError.unsupportedSource { throw UploadError.unsupportedItem(components.joined(separator: "/")) }
             guard expectedIdentity == nil || expectedIdentity == identity else {
                 throw UploadError.sourceChanged
             }
             guard try source.resourceValues(forKeys: [.isPackageKey]).isPackage != true else {
-                throw UploadError.unsupportedSource
+                throw UploadError.unsupportedItem(components.joined(separator: "/"))
             }
             // Finder metadata is not useful on the device; report the exclusion.
             if source.lastPathComponent == ".DS_Store" {

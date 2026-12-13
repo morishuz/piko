@@ -119,7 +119,7 @@ private actor RuntimeReadOnlyUploadBackend: MTPUploadBackend {
     #expect(!model.acceptUploadDrop([try local.file("not-sent.txt")]))
 }
 
-@MainActor @Test func fileOnlyBackendWithoutRecognisedBinRejectsAllUploadDrops() async throws {
+@MainActor @Test func fileOnlyBackendRejectsUnusableUploadDropsButNeedsNoBin() async throws {
     let local = try UploadFixture()
     let backend = FileOnlyDropBackend()
     let model = DeviceBrowserModel(client: backend)
@@ -128,7 +128,7 @@ private actor RuntimeReadOnlyUploadBackend: MTPUploadBackend {
     #expect(!model.acceptUploadDrop([]))
     #expect(!model.acceptUploadDrop([try #require(URL(string: "https://example.com/file.txt"))]))
     #expect(!model.acceptUploadDrop([local.root]))
-    #expect(!model.canUpload && model.writeRestriction != nil)
+    #expect(model.canUpload && !model.canOpenBin && model.binIssue == nil)
     for _ in 0..<10 { await Task.yield() }
     #expect(await backend.uploadCount == 0)
 }
@@ -195,7 +195,7 @@ private actor RuntimeReadOnlyUploadBackend: MTPUploadBackend {
     #expect(!model.canUpload)
     #expect(model.transfers.results.count == 3)
     #expect(model.transfers.results.last?.outcome == .notAttempted)
-    #expect(model.transferConfirmation?.contains("1 uncertain") == true)
+    #expect(model.transferConfirmation?.contains("may be incomplete") == true)
     // A terminal loss exposes Connect directly; a successful fresh connection
     // clears the prior upload uncertainty without requiring a redundant dispose.
     await model.connectAndLoad()
@@ -322,8 +322,9 @@ private actor ControlledUploadBackend: MTPUploadBackend {
     #expect(model.state == .reconnectRequired(timeout.localizedDescription))
     #expect(model.uploadNeedsReconnect)
     #expect(model.operationError == nil)
-    #expect(model.transferConfirmation?.contains("1 uncertain") == true)
-    #expect(model.transferConfirmation?.contains("reconnect before retrying") == true)
+    #expect(model.transferConfirmation?.hasPrefix("Upload interrupted") == true)
+    #expect(model.transferConfirmation?.contains("“timeout.png” may not have uploaded completely.") == true)
+    #expect(model.transferConfirmation?.contains("reconnect before uploading again") == true)
 }
 
 @MainActor @Test func uploadStopFinishesCurrentRejectsOverlapAndCleansSnapshot() async throws {

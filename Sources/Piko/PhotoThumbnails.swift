@@ -6,7 +6,7 @@ enum FileViewMode: String, CaseIterable { case list, grid }
 
 enum ThumbnailGenerationError: LocalizedError {
     case unsupportedImage
-    var errorDescription: String? { "This photo cannot be decoded safely into a thumbnail." }
+    var errorDescription: String? { "Piko can't make a preview of this photo." }
 }
 
 /// Optional, read-only capability. Cancellation skips unstarted work but must
@@ -130,7 +130,7 @@ final class PhotoThumbnailStore: ObservableObject {
     private let entryLimit: Int
     private let byteLimit: Int
 
-    init(backend: any MTPBackend, entryLimit: Int = 128, byteLimit: Int = 8 * 1024 * 1024) {
+    init(backend: any MTPBackend, entryLimit: Int = 512, byteLimit: Int = 64 * 1024 * 1024) {
         self.backend = backend as? any MTPThumbnailBackend
         self.entryLimit = max(1, entryLimit)
         self.byteLimit = max(0, byteLimit)

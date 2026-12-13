@@ -156,7 +156,10 @@ private struct DeviceSidebarRow: View {
                 Text(status).font(.caption).lineLimit(2)
             }
             if browser.operationError != nil || browser.transferConfirmation != nil {
-                Button(action: select) {
+                Button {
+                    select()
+                    browser.revealOperationError()
+                } label: {
                     Label(browser.operationError != nil ? "View error" : "View transfer results",
                           systemImage: browser.operationError != nil ? "exclamationmark.circle" : "checkmark.circle")
                 }.buttonStyle(.link).font(.caption)

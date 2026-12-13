@@ -71,6 +71,21 @@ actor SyntheticUploadDevice: MTPBulkTransport {
     var changeIdentityOnEnd = false
     var failPartialPayload = false
     var ignoreDelete = false
+    private var freeSpace = UInt64(1) << 29
+    private var saturatedNames: Set<String> = []
+    private(set) var largeReads: [[UInt32]] = []
+    func configureFreeSpace(_ bytes: UInt64) { freeSpace = bytes }
+    /// Like a responder that breaks its USB stream when asked for zero bytes.
+    private var breaksOnEmptyReads = false
+    func configureBreaksOnEmptyReads() { breaksOnEmptyReads = true }
+    /// ObjectInfo cannot express 4 GiB or more and reports 0xFFFFFFFF instead.
+    func configureSaturatedSize(_ names: Set<String>) { saturatedNames = names }
+    func rename(handle: UInt32, to name: String) throws {
+        guard var object = objects[handle] else { throw SyntheticUploadDeviceError.invalidExchange }
+        object.info = try ObjectInfo.uploadFile(storageID: 1, parent: object.info.parent,
+            size: UInt64(object.data.count), filename: name)
+        objects[handle] = object
+    }
     private var unavailableHandles: Set<UInt32> = []
     private var unavailableAfterMove = false
     func configureUnavailable(_ handles: Set<UInt32>, afterMove: Bool = false) {
@@ -305,6 +320,12 @@ actor SyntheticUploadDevice: MTPBulkTransport {
             } else {
                 try enqueueResponse(transaction: header.transaction, code: 0x2010)
             }
+        case ReadSession.getPartialObject64Code:
+            guard parameters.count == 4 else { throw SyntheticUploadDeviceError.invalidExchange }
+            largeReads.append(parameters)
+            if parameters[3] > 1024 { try enqueueResponse(transaction: header.transaction, code: 0x2002); return }
+            try enqueueData(Data(repeating: 7, count: Int(parameters[3])), operation: header.code,
+                transaction: header.transaction, responseParameters: [parameters[3]])
         case 0x95C4:
             guard parameters.count == 1, editingHandle == nil, objects[parameters[0]] != nil else {
                 throw SyntheticUploadDeviceError.invalidExchange
@@ -374,7 +395,7 @@ actor SyntheticUploadDevice: MTPBulkTransport {
             writer.append(UInt16(2))
             writer.append(reportedAccess)
             writer.append(UInt64(1) << 30)
-            writer.append(UInt64(1) << 29)
+            writer.append(freeSpace)
             writer.append(UInt32.max)
             try writer.append(string: "Upload storage")
             try writer.append(string: "")
@@ -412,6 +433,9 @@ actor SyntheticUploadDevice: MTPBulkTransport {
                     modificationDate: info.modificationDate)
             }
             var encoded = try info.encoded()
+            if saturatedNames.contains(info.filename) {
+                encoded.replaceSubrange(8..<12, with: Data(repeating: 0xFF, count: 4))
+            }
             if !info.isDirectory, thumbnailSize > 0 {
                 var thumbnail = DatasetWriter()
                 thumbnail.append(UInt16(0x3801))
@@ -429,6 +453,9 @@ actor SyntheticUploadDevice: MTPBulkTransport {
                 throw SyntheticUploadDeviceError.invalidExchange
             }
             objectReads.append(parameters[0])
+            if breaksOnEmptyReads, partial ? parameters[2] == 0 : object.data.isEmpty {
+                throw SyntheticUploadDeviceError.transportFailure
+            }
             var payload = object.data
             if corruptReadback, object.info.filename == "Restore.json", !payload.isEmpty {
                 payload[0] ^= 1
@@ -812,7 +839,6 @@ struct SwiftUploadBackendTests {
         #expect(model.canUpload == (code == 0x200F))
         #expect(model.canDropIntoBin == (code == 0x200F))
         #expect(await backend.supportsBinDeletion(storageID: 1) == (code == 0x200F))
-        #expect(model.canOpenBin)
         let before = await device.snapshot().writeOperationCommands.count
         await device.configureFault()
         if code == 0x200E {
@@ -860,10 +886,10 @@ struct SwiftUploadBackendTests {
         #expect(reported.uploadEnabled == (access == 0))
         #expect(reported.binEnabled == (access == 0))
         #expect(browser.uploadEnabled == model.canUpload)
-        #expect(browser.binEnabled == (access == 0))
-        #expect(browser.binExists == (access == 0))
+        #expect(browser.binEnabled == false)
+        #expect(browser.binExists == false)
         #expect(browser.binDropEnabled == (access == 0))
-        #expect(await device.snapshot().writeOperationCommands.isEmpty == (access != 0))
+        #expect(await device.snapshot().writeOperationCommands.isEmpty)
         try await backend.disconnect()
     }
 

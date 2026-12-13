@@ -332,6 +332,36 @@ public actor ReadSession {
         return result.data
     }
 
+    public static let getPartialObject64Code: UInt16 = 0x95C1
+
+    /// Android's 64-bit variant, for files an ordinary 32-bit offset cannot reach.
+    public func partialObject64(handle: UInt32, offset: UInt64, count: UInt32) async throws -> Data {
+        guard handle != 0, handle != UInt32.max, count <= Self.maximumPartialObjectBytes,
+            offset <= UInt64.max - UInt64(count) else { throw WireError.invalidLength }
+        let result = try await exchange(code: Self.getPartialObject64Code,
+            parameters: [handle, UInt32(truncatingIfNeeded: offset), UInt32(offset >> 32), count],
+            needsSession: true, expectsData: true,
+            limit: Int(count), expectedSize: UInt64(count), sink: nil)
+        guard result.response.parameters == [count] else {
+            await invalidate()
+            throw WireError.objectSizeMismatch
+        }
+        return result.data
+    }
+
+    /// ObjectInfo's 32-bit size field saturates at 4 GiB. This optional MTP
+    /// property carries the real size.
+    public func objectSize(handle: UInt32) async throws -> UInt64 {
+        guard handle != 0, handle != UInt32.max else { throw WireError.invalidLength }
+        let data = try await sampleProperty(handle: handle, property: 0xDC04, limit: 8)
+        return try await decode {
+            var reader = DatasetReader(data)
+            let value = try reader.readUInt64()
+            try reader.requireEnd()
+            return value
+        }
+    }
+
     public static let sendPartialObjectCode: UInt16 = 0x95C2
     public static let beginEditObjectCode: UInt16 = 0x95C4
     public static let endEditObjectCode: UInt16 = 0x95C5

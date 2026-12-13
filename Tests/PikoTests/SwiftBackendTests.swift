@@ -686,7 +686,7 @@ private func picture(_ backend: SwiftMTPBackend) async throws -> MTPFile {
 
 @Test func swiftBackendRejectsInconsistentAndUnsafeListings() async throws {
     for fault: WireDevice.Fault in [
-        .wrongStorage, .duplicateNames, .duplicateHandles, .unsafeName, .wrongParent,
+        .wrongStorage, .duplicateHandles, .wrongParent,
     ] {
         let device = WireDevice(fault: fault)
         let backend = try await connect(device)
@@ -697,6 +697,27 @@ private func picture(_ backend: SwiftMTPBackend) async throws -> MTPFile {
         await #expect(throws: BackendSessionError.reconnectRequired) {
             try await backend.contents(storageID: 1, path: "/", showHiddenFiles: true)
         }
+    }
+}
+
+@Test func swiftBackendHidesUnusableNamesWithoutLosingTheConnection() async throws {
+    for fault: WireDevice.Fault in [.duplicateNames, .unsafeName] {
+        let device = WireDevice(fault: fault)
+        let backend = try await connect(device)
+        for path in ["/", "/Pictures"] {
+            do {
+                let view = try await backend.browseContents(storageID: 1, path: path, showHiddenFiles: true)
+                if view.unavailableCount > 0 {
+                    #expect(view.warning != nil)
+                    // A transfer needs a complete view, so it must refuse.
+                    await #expect(throws: SwiftBackendError.unusableItems(path)) {
+                        try await backend.contents(storageID: 1, path: path, showHiddenFiles: true)
+                    }
+                }
+            } catch BackendError.invalidPath { /* The folder itself is unusable. */ }
+        }
+        #expect(await !device.closed)
+        try await backend.disconnect()
     }
 }
 
@@ -862,8 +883,8 @@ private actor DeviceFactory {
     #expect(model.isConnected)
     #expect(model.currentPath == "/Pictures")
     #expect(model.files.map(\.name) == ["Empty folder", "日本語 📷.bin"])
-    #expect(model.transferConfirmation?.contains("was not retried") == true)
-    #expect(model.transferConfirmation?.contains("restored automatically") == true)
+    #expect(model.transferConfirmation?.hasPrefix("Download interrupted") == true)
+    #expect(model.transferConfirmation?.contains("Piko has reconnected to the device.") == true)
     #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).isEmpty)
     #expect(await broken.closeCount == 1)
     #expect(await healthy.commands.filter { $0 == 0x1009 }.isEmpty)
@@ -1037,7 +1058,8 @@ private struct RangedDownloadTests {
             model.transfers.cancelTransfer()
             await device.resumeRange()
             await download.value
-            #expect(await device.rangeRequests.count - before == 2 + Int(pauseAt / ReadSession.maximumPartialObjectBytes))
+            // The empty file needs no range request.
+            #expect(await device.rangeRequests.count - before == 1 + Int(pauseAt / ReadSession.maximumPartialObjectBytes))
             #expect(await device.cancelRequests == 0)
             #expect(await device.closeCount == 0)
             #expect(await device.sawCancelledRead == false)

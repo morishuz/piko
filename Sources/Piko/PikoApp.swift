@@ -12,13 +12,13 @@ final class PikoApplicationDelegate: NSObject, NSApplicationDelegate {
         guard let manager else { return .terminateNow }
         if manager.hasActiveOperations || waitingToQuit {
             let alert = NSAlert()
-            alert.messageText = waitingToQuit ? "Still finishing the device operation" : "A device operation is still running"
+            alert.messageText = waitingToQuit ? "Still finishing up…" : "A transfer is still running"
             let active = manager.devices.map(\.browser).filter(\.isBusy)
             let canCancel = !active.isEmpty && active.allSatisfy { $0.transfers.isRunning && $0.transfers.canCancelActiveTransfer }
             alert.informativeText = canCancel
-                ? "Piko will finish the current small part, clean up an incomplete upload and close all device connections before quitting. Quit Now bypasses cleanup and may require unplugging the device."
-                : "A safe quit finishes the current operation and closes every device session. Quitting immediately can leave the phone sending file data; unplug and reconnect its USB cable before using Piko again. An interrupted upload or move may need inspection on the device."
-            alert.addButton(withTitle: waitingToQuit ? "Keep Waiting" : (canCancel ? "Cancel Transfer and Quit" : "Stop After Current Operation and Quit"))
+                ? "Piko can cancel the transfer, tidy up and then quit. If you quit now, you may need to unplug the device before using it again."
+                : "Piko can finish the current step and then quit. If you quit now, you may need to unplug the device before using it again, and check any file that was being transferred."
+            alert.addButton(withTitle: waitingToQuit ? "Keep Waiting" : (canCancel ? "Cancel Transfer and Quit" : "Finish Current Step and Quit"))
             alert.addButton(withTitle: "Quit Now")
             if !waitingToQuit { alert.addButton(withTitle: "Keep App Open") }
             let choice = alert.runModal()
@@ -36,6 +36,8 @@ final class PikoApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Quit Now abandons transfers; do not abandon their partial files too.
+        TemporaryFolders.shared.removeAll()
         diagnostics?.finishShutdown(clean: orderlyShutdown)
     }
 }
@@ -47,6 +49,7 @@ struct PikoApp: App {
     private let diagnostics: AppDiagnostics
 
     init() {
+        Task.detached(priority: .utility) { TemporaryFolders.shared.removeAbandoned() }
         let diagnostics = AppDiagnostics()
         self.diagnostics = diagnostics
         let manager = DeviceManager(diagnostics: diagnostics.log)

@@ -9,22 +9,35 @@ public enum WireError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .truncated: "The device response ended early. Reconnect before retrying."
-        case .invalidLength, .invalidType, .invalidString:
-            "The device returned malformed MTP data. Reconnect before retrying."
-        case .sizeLimit: "This transfer exceeds the supported file size."
-        case .unexpectedTransaction, .unexpectedContainer:
-            "The MTP response did not match the current transaction. Reconnect before retrying."
-        case .objectSizeMismatch: "The transfer size does not match the object's metadata."
-        case .streamingWriteUnsupported:
-            "This USB transport cannot stream an outbound MTP object safely."
-        case .response(let code): "The device rejected the MTP operation (\(String(format: "0x%04x", code)))."
-        case .disconnected: "The MTP session is disconnected. Reconnect before retrying."
-        case .busy: "An MTP transaction is already in progress."
-        case .sessionRequired: "An open MTP session is required."
-        case .sessionAlreadyOpen: "The MTP session is already open."
-        case .transactionExhausted: "The MTP transaction counter is exhausted. Reconnect before continuing."
+        case .truncated, .invalidLength, .invalidType, .invalidString, .unexpectedTransaction, .unexpectedContainer:
+            "The device sent an unexpected response. Reconnect and try again."
+        case .sizeLimit: "This file is too large to transfer."
+        case .objectSizeMismatch: "The file's size didn't match what the device reported. Try again."
+        case .streamingWriteUnsupported: "This connection can't upload this file."
+        case .response(let code): Self.responseText(code)
+        case .disconnected: "The device is disconnected. Reconnect and try again."
+        case .busy: "The device is busy with another request. Try again in a moment."
+        case .sessionRequired, .sessionAlreadyOpen, .transactionExhausted:
+            "The connection to the device needs restarting. Reconnect and try again."
         }
+    }
+}
+
+extension WireError {
+    /// Plain wording for the refusals people actually meet; the code stays
+    /// at the end so a report still identifies the exact response.
+    static func responseText(_ code: UInt16) -> String {
+        let reason: String
+        switch code {
+        case 0x2005: reason = "The device doesn't support this."
+        case 0x2009: reason = "That item is no longer on the device. Refresh and try again."
+        case 0x200C: reason = "The device's storage is full."
+        case 0x200D, 0x200E: reason = "This item or storage is read-only."
+        case 0x200F: reason = "The device refused access. Unlock it and try again."
+        case 0x2019: reason = "The device is busy. Try again in a moment."
+        default: reason = "The device refused the request."
+        }
+        return reason + " (" + String(format: "0x%04X", code) + ")"
     }
 }
 

@@ -370,7 +370,7 @@ func finderPromiseCompletionDistinguishesCancellationFromFailure(cancelled: Bool
     await model.connectAndLoad()
     await model.download(files: model.files, to: directory.url)
     #expect(!model.isTransferring)
-    #expect(model.transferConfirmation?.contains("3 files downloaded") == true)
+    #expect(model.transferConfirmation?.contains("3 downloaded") == true)
     #expect(model.transferConfirmation?.contains("1 failed") == true)
     #expect(
         !FileManager.default.fileExists(

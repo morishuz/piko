@@ -9,9 +9,23 @@ struct BinStorageIdentity: Codable, Equatable, Sendable {
     let volumeLabel: String
     let storageDescription: String
     let capacity: UInt64
+
+    /// A Bin must not be lost because the device was renamed, updated or its
+    /// card relabelled. A serial number is decisive; without one, the model and
+    /// at least one description of the storage must still agree.
+    func isSameStorage(as other: Self) -> Bool {
+        guard manufacturer == other.manufacturer, serialNumber == other.serialNumber else { return false }
+        if !serialNumber.isEmpty, !serialNumber.allSatisfy({ $0 == "0" }) { return true }
+        return model == other.model && (capacity == other.capacity
+            || !volumeLabel.isEmpty && volumeLabel == other.volumeLabel
+            || !storageDescription.isEmpty && storageDescription == other.storageDescription)
+    }
 }
 
 protocol MTPBinBackend: MTPFolderUploadBackend, MTPMoveBackend {
+    /// A complete hidden-inclusive listing. With `reuse`, entries this session
+    /// read moments ago need not be read again.
+    func binContents(storageID: UInt32, path: String, reuse: Bool) async throws -> [MTPFile]
     func supportsBinDeletion(storageID: UInt32) async -> Bool
     func deleteBinItem(storageID: UInt32, file: MTPFile, within root: String) async throws
     func supportsBin(storageID: UInt32) async -> Bool
@@ -24,15 +38,15 @@ enum BinError: LocalizedError, Equatable {
     case conflict(String)
     var errorDescription: String? {
         switch self {
-        case .missing: "No recognised Piko Bin exists on this storage. Reconnect to prepare it."
-        case .unsupported: "This storage must support uploads, folders and device-side moves to use the bin."
-        case .invalidEntry: "This is not a valid Piko bin entry, or its restore location is unsafe. Inspect the visible Piko Bin folder for manual recovery."
-        case .emptyEntry: "This entry contains no recoverable item. It may have been restored already, moved manually, or interrupted before the original was moved. The recovery notes are retained."
-        case .changed: "The selected item or its storage changed. Refresh and select it again."
-        case .preparationSessionChanged: "The connection was recovered while checking Bin compatibility. The selected item was not moved. Select it again to retry; preparation notes remain in the Bin."
-        case .deletionUncertain: "Permanent deletion stopped with an uncertain result. Reconnect and inspect the bin before continuing. No deletion will be retried automatically."
-        case .uncertain: "The move outcome is uncertain. Reconnect and inspect the Bin folder before continuing. The recovery information remains on the device; no move will be retried automatically."
-        case .conflict(let path): "An item already exists at the destination: \(path). Nothing was overwritten. Move or rename the existing item before restoring."
+        case .missing: "The Bin is no longer on this device. Refresh and try again."
+        case .unsupported: "This device doesn't support the Bin."
+        case .invalidEntry: "Piko doesn't recognise this Bin item, so it can't restore it. You can still find it in the Piko Bin folder on the device."
+        case .emptyEntry: "This Bin entry is empty. The item may already have been restored or moved."
+        case .changed: "This item has changed since it was listed. Refresh and select it again."
+        case .preparationSessionChanged: "The connection was interrupted, so nothing was moved. Select the item and try again."
+        case .deletionUncertain: "Piko couldn't confirm the deletion. Reconnect and check the Bin before continuing."
+        case .uncertain: "Piko couldn't confirm the move. Reconnect and check the Bin before continuing."
+        case .conflict(let path): "“\((path as NSString).lastPathComponent)” is already in \(Notice.folder((path as NSString).deletingLastPathComponent)), so it wasn't restored. Move or rename the existing item, then try again."
         }
     }
 }
@@ -43,6 +57,10 @@ enum BinLayout {
     // A navigation destination, never a path passed to an MTP operation.
     static let overview = "piko:bin"
     static let markerName = "Piko-Bin.json"
+    /// Android's signal that galleries should not show this folder's media.
+    static let noMediaName = ".nomedia"
+    /// Files Piko keeps in the Bin's top folder that are not binned items.
+    static func isHousekeeping(_ name: String) -> Bool { name == markerName || name == noMediaName }
     static let metadataName = "Restore.json"
     static let payloadName = "Files"
     static func isCandidateRoot(_ path: String) -> Bool {
@@ -78,7 +96,7 @@ struct BinMarker: Codable, Equatable, Sendable {
         self.storage = storage
     }
     func matches(_ identity: BinStorageIdentity) -> Bool {
-        format == "org.piko.device-bin" && version == 1 && storage == identity
+        format == "org.piko.device-bin" && version == 1 && storage.isSameStorage(as: identity)
     }
 }
 
@@ -114,7 +132,7 @@ struct BinRecord: Codable, Equatable, Sendable {
     var originalPath: String { RemotePath.appending(originalName, to: originalParent) }
 
     func validate(entryName: String, storage: BinStorageIdentity, roots: [String]) throws {
-        guard version == 1, self.entryName == entryName, self.storage == storage else {
+        guard version == 1, self.entryName == entryName, self.storage.isSameStorage(as: storage) else {
             throw BinError.invalidEntry
         }
         do {

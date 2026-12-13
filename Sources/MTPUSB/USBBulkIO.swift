@@ -23,30 +23,27 @@ public enum USBError: LocalizedError, Equatable, DiagnosticError {
         switch self {
         case .noCandidate:
             return
-                "No supported USB MTP interface found. Unlock the device and select file-transfer mode."
+                "Piko can't find the device's file transfer connection. Unlock it and choose File Transfer."
         case .ambiguousCandidates(let candidates):
             return
-                "Several USB interfaces match. Disconnect other devices, or explicitly select one: \(candidates.joined(separator: ", "))."
+                "More than one device matches. Disconnect the others and try again. (\(candidates.joined(separator: ", ")))"
         case .targetNotFound:
             return
-                "The selected USB interface is no longer available. Enumerate again after reconnecting."
-        case .status(let code, let transferred):
+                "The device is no longer available. Reconnect it and try again."
+        case .status(let code, _):
             let reason: String
             switch code {
-            case -3: reason = "USB access denied. Another app or macOS camera service may be using the device. Close Photos and Image Capture, then reconnect the camera"
-            case -4: reason = "USB device disconnected"
-            case -6: reason = "USB interface is busy; quit other MTP/photo applications"
-            case -7: reason = "USB transfer timed out"
-            case -8: reason = "USB receive overflow"
-            case -9: reason = "USB endpoint stalled"
-            default: reason = "USB operation failed"
+            case -3: reason = "Another app is using the device. Quit Photos and Image Capture, then reconnect it."
+            case -4: reason = "The device was disconnected. Reconnect it and try again."
+            case -6: reason = "Another app is using the device. Quit other photo or file transfer apps, then reconnect it."
+            case -7: reason = "The device stopped responding. Unplug it and plug it back in, then try again."
+            default: reason = "The USB connection failed. Unplug the device and plug it back in, then try again."
             }
-            return
-                "\(reason) (\(code), \(transferred) bytes transferred). Reconnect before retrying; no automatic replay."
-        case .invalidTransfer: return "Invalid USB transfer size or result."
-        case .shortWrite: return "The USB command was only partially sent. Reconnect before retrying."
-        case .closed: return "The USB interface is closed."
-        case .busy: return "USB I/O is already in progress."
+            return "\(reason) (USB error \(code))"
+        case .invalidTransfer: return "The USB connection returned unexpected data. Reconnect and try again."
+        case .shortWrite: return "The USB connection was interrupted. Reconnect and try again."
+        case .closed: return "The USB connection is closed. Reconnect and try again."
+        case .busy: return "The USB connection is busy. Try again in a moment."
         }
     }
 }

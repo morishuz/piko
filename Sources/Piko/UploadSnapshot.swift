@@ -13,7 +13,7 @@ struct UploadSnapshot: Sendable {
     init(
         source: URL, expectedIdentity: UploadSourceIdentity? = nil,
         cancelled: @Sendable () -> Bool = { false },
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory, allowsCloning: Bool = true
     ) throws {
         func checkCancellation() throws {
             if cancelled() || Task.isCancelled { throw CancellationError() }
@@ -44,9 +44,20 @@ struct UploadSnapshot: Sendable {
         try fm.createDirectory(
             at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
+        TemporaryFolders.shared.register(directory)
         do {
             let copy = directory.appendingPathComponent(source.lastPathComponent)
-            let destinationDescriptor = Darwin.open(
+            // An APFS clone is instant and shares the source's disk blocks.
+            // Other volumes fall back to a full copy.
+            let cloned = allowsCloning && fclonefileat(sourceDescriptor, AT_FDCWD, copy.path, UInt32(CLONE_NOOWNERCOPY)) == 0
+            if cloned {
+                // A locked or read-only source must not produce a clone that
+                // cannot be opened or cleaned up.
+                _ = lchflags(copy.path, 0)
+                guard Darwin.chmod(copy.path, 0o600) == 0 else { throw LocalFileIO.error(errno, for: copy) }
+            }
+            let destinationDescriptor = cloned ? Darwin.open(
+                copy.path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW) : Darwin.open(
                 copy.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                 mode_t(0o600))
             guard destinationDescriptor >= 0 else {
@@ -55,12 +66,12 @@ struct UploadSnapshot: Sendable {
             }
             defer { _ = Darwin.close(destinationDescriptor) }
 
-            try Self.copy(
+            if !cloned { try Self.copy(
                 from: sourceDescriptor, to: destinationDescriptor,
-                expectedSize: sourceIdentity.size, checkCancellation: checkCancellation)
+                expectedSize: sourceIdentity.size, checkCancellation: checkCancellation) }
 
             // Preserve the user-visible source timestamp without copying broad
-            // permissions or extended attributes into this private staging file.
+            // permissions into this private staging file.
             let timestamps = [
                 timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)),
                 timespec(
@@ -89,12 +100,12 @@ struct UploadSnapshot: Sendable {
             file = copy
             size = sourceIdentity.size
         } catch {
-            try? fm.removeItem(at: directory)
+            TemporaryFolders.shared.remove(directory)
             throw error
         }
     }
 
-    func remove() { try? FileManager.default.removeItem(at: folder) }
+    func remove() { TemporaryFolders.shared.remove(folder) }
 
     private static func copy(
         from source: Int32, to destination: Int32, expectedSize: Int64,

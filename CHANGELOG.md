@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Files larger than 4 GB, on devices with Android's extended MTP operations.
+- A free-space check before each upload.
+- The Bin adds a `.nomedia` file so binned photos and videos stay out of Android
+  galleries.
+
+### Changed
+
+- Connecting no longer creates a Piko Bin. It is created by the first deletion,
+  and uploads and moves no longer depend on it. Its item count appears shortly
+  after connecting.
+- Clicking a storage in the sidebar always goes to its top folder.
+- Error and transfer messages are shorter and plainer, with a title saying what
+  happened.
+- Much less device traffic when connecting, deleting, and uploading to big folders.
+- A renamed or updated device keeps its existing Bin.
+
+### Fixed
+
+- Downloads keep the date reported by the device and get ordinary permissions.
+- Items with duplicate or invalid names no longer drop the connection.
+- Unfinished files left by Quit Now or a crash are removed at the next launch.
+- Thumbnails no longer disappear in large windows.
+- "View error" shows the connection error.
+- Empty files download without asking the device for zero bytes, which some
+  phones mishandle.
+- Faster menus for large selections, faster upload preparation on APFS, and
+  folder upload errors that name the unsupported item.
+
 ## 0.16.0 — 2026-10-19
 
 Build 69. Includes the GUI improvements prepared in 0.15.5 (build 68).

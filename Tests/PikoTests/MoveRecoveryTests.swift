@@ -83,7 +83,7 @@ struct MoveRecoveryTests {
         let original = try #require(browser.files.first { $0.name == "photo.jpg" })
         await browser.performBinAction(files: [original], action: .trash)
         #expect(browser.isConnected)
-        #expect(browser.operationError?.contains("selected item was not moved") == true)
+        #expect(browser.operationError?.contains("nothing was moved") == true)
         let refreshed = try #require(browser.files.first { $0.name == original.name })
         #expect(refreshed.sessionID != original.sessionID)
         #expect(refreshed.path == original.path)

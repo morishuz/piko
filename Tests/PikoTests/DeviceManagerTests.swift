@@ -191,7 +191,7 @@ struct DeviceManagerTests {
         await first.browser.upload(sources: [source])
         #expect(await a.uploads == 1)
         #expect(await b.uploads == 0)
-        #expect(first.browser.transferConfirmation?.contains("1 failed") == true)
+        #expect(first.browser.transferConfirmation?.contains("couldn't be uploaded") == true)
         #expect(first.browser.canUpload && second.browser.canUpload)
         #expect(second.browser.transferConfirmation == nil && second.browser.operationError == nil)
         #expect(second.browser.currentPath == "/Files")

@@ -37,7 +37,7 @@ struct MTPDirectoryListing: Sendable {
     var unavailableCount = 0
     var warning: String? {
         unavailableCount == 0 ? nil :
-            "The device listed \(unavailableCount) unavailable item(s) in this folder or its parent folders. Available items are shown. Refresh to try again."
+            "\(Notice.count(unavailableCount, "item")) couldn't be shown. Refresh to try again."
     }
 }
 
@@ -46,13 +46,13 @@ enum MoveError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unverified:
-            "The device accepted the move, but its file listing could not confirm the result. Inspect the source and destination before retrying. No move was repeated; Bin recovery information, if present, remains on the device."
+            "The device accepted the move but couldn't confirm it. Check both folders before trying again."
         case .notApplied:
-            "The device reported success, but the file is still listed in its original folder. Browsing was restored automatically. The move was not repeated and the remaining items were stopped."
+            "The device said the move worked, but the item is still in its original folder. Nothing else was moved."
         case .recoveryUnavailable:
-            "The device reported success but its file listing is inconsistent, and it rejected automatic recovery. The connection remains open so you can browse available files. Unplug and reconnect this device's USB cable to retry a full listing, then inspect the source and destination. The move was not repeated."
+            "After the move, the device's file list is out of date. Unplug the USB cable and plug it back in, then check both folders."
         case .recoveryFailed:
-            "The device reported success but left its file listing inconsistent. Automatic recovery could not restore a verified listing. Unplug and reconnect this device's USB cable, then inspect the source and destination. The move was not repeated."
+            "After the move, the device's file list is out of date and Piko couldn't refresh it. Unplug the USB cable and plug it back in, then check both folders."
         }
     }
 }
@@ -89,6 +89,8 @@ protocol MTPUploadBackend: MTPBackend {
     /// Largest regular file this backend can encode in one upload container.
     /// `nil` means that the backend does not expose a useful preflight limit.
     var maximumUploadFileSize: Int64? { get }
+    /// The same limit for the connected device, which may support larger files.
+    func maximumUploadFileSize(for storageID: UInt32) async -> Int64?
 
     /// Runtime capability check. A backend may support uploads in general while
     /// the connected device or selected storage does not.
@@ -102,6 +104,7 @@ protocol MTPUploadBackend: MTPBackend {
 
 extension MTPUploadBackend {
     var maximumUploadFileSize: Int64? { nil }
+    func maximumUploadFileSize(for storageID: UInt32) async -> Int64? { maximumUploadFileSize }
     func supportsUploadCancellation(to storageID: UInt32) async -> Bool { capabilities.canCancelActiveTransfer }
     func supportsUpload(to storageID: UInt32) async -> Bool { true }
 }
@@ -124,6 +127,9 @@ protocol MTPFolderUploadBackend: MTPUploadBackend {
 enum UploadDirectoryDisposition: Sendable { case created, skippedExisting }
 
 enum UploadError: LocalizedError, Equatable {
+    case unsupportedItem(String)
+    case notEnoughSpace(needed: Int64, available: Int64)
+    case tooLarge
     case unsupportedSource, sourceChanged, readOnlyStorage, unsupportedBackend
     case cancelledSessionRecovered, cancelledAndRemoved
     case rejected(String)
@@ -131,17 +137,23 @@ enum UploadError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unsupportedSource:
-            "This item is not a supported regular file. Packages, symbolic links and special files are not supported."
-        case .sourceChanged: "The source changed while preparing its upload. Try again after saving the file."
-        case .readOnlyStorage: "This device storage reports that it is read-only."
-        case .unsupportedBackend: "This backend does not support uploads."
+            "Piko can only upload ordinary files and folders, not packages or links."
+        case .unsupportedItem(let path):
+            "Nothing was uploaded because “\(path)” is a package or link, which Piko can't upload. Remove it and try again."
+        case .notEnoughSpace(let needed, let available):
+            "There isn't enough space on the device. This needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)), and \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is free."
+        case .tooLarge:
+            "This device can't receive files larger than 4 GB."
+        case .sourceChanged: "The file changed while Piko was reading it. Save it and try again."
+        case .readOnlyStorage: "This storage is read-only."
+        case .unsupportedBackend: "This device doesn't accept uploads."
         case .cancelledAndRemoved:
-            "Upload cancelled. The incomplete file was removed and the device remains connected."
+            "Upload cancelled. The incomplete file was removed."
         case .cancelledSessionRecovered:
-            "Upload cancelled. The device completed MTP cancellation and is ready for another command."
+            "Upload cancelled."
         case .rejected(let message): message
         case .verificationFailed:
-            "The device did not report exactly one uploaded file with the expected size."
+            "The device didn't confirm the upload. Check the file on the device before trying again."
         }
     }
 }
@@ -169,9 +181,9 @@ enum BackendError: LocalizedError, Equatable, DiagnosticError {
         switch self {
         case .disconnected: "The device is disconnected."
         case .noStorage:
-            "No MTP storage became available. Keep the device unlocked, reselect File Transfer, and reconnect."
-        case .invalidPath(let path): "Unsafe or invalid file path: \(path)"
-        case .busy: "An operation is already running."
+            "The device isn't showing any storage. Unlock it, choose File Transfer, then reconnect."
+        case .invalidPath(let path): "“\((path as NSString).lastPathComponent)” isn't a name Piko can use."
+        case .busy: "Piko is busy with something else. Try again in a moment."
         }
     }
 
@@ -205,13 +217,13 @@ enum BackendSessionError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .physicalReconnectRequired:
-            "The device did not confirm transfer cancellation. Unplug its USB cable, reconnect it and select File Transfer before trying again. A partial upload may remain; no operation was replayed."
+            "The device didn't stop the transfer. Unplug the USB cable and plug it back in, then choose File Transfer. A partly uploaded file may be left on the device."
         case .listingRecoveryFailed:
             MoveError.recoveryFailed.localizedDescription
         case .reconnectRequired:
-            "The device session was lost or changed. Reconnect before continuing."
+            "The connection to the device was lost. Click Connect to reconnect."
         case .usbTransportFailure(let message):
-            "The USB/MTP connection failed and can no longer be used: \(message)"
+            "The USB connection stopped working. Click Connect to reconnect.\n\nDetails: \(message)"
         }
     }
 }

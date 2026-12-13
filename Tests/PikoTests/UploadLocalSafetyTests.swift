@@ -73,7 +73,7 @@ private final class ReplaceSourceAfterChecks: @unchecked Sendable {
     #expect(throws: CancellationError.self) {
         try UploadSnapshot(
             source: source, cancelled: cancellation.check,
-            temporaryDirectory: fixture.snapshots)
+            temporaryDirectory: fixture.snapshots, allowsCloning: false)
     }
     #expect(cancellation.checks >= 4)
     #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.snapshots.path).isEmpty)
@@ -97,7 +97,7 @@ private final class ReplaceSourceAfterChecks: @unchecked Sendable {
     #expect(throws: UploadError.sourceChanged) {
         try UploadSnapshot(
             source: source, cancelled: replacement.check,
-            temporaryDirectory: fixture.snapshots)
+            temporaryDirectory: fixture.snapshots, allowsCloning: false)
     }
     #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.snapshots.path).isEmpty)
 }

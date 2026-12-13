@@ -15,7 +15,7 @@ final class DownloadFileSink: @unchecked Sendable {
 
     init(url: URL, expectedSize: Int64, name: String, progress: @escaping ProgressHandler) throws {
         let descriptor = Darwin.open(
-            url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
         guard descriptor >= 0 else { throw LocalFileIO.error(errno) }
         file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         self.url = url
@@ -34,10 +34,18 @@ final class DownloadFileSink: @unchecked Sendable {
         progress(TransferProgress(fileName: name, bytesTransferred: count, totalBytes: expectedSize))
     }
 
-    func finish() throws {
+    /// The staging folder keeps an unfinished file private; the finished file
+    /// gets ordinary permissions and the device's own date.
+    func finish(modified: Date? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         guard count == expectedSize else { throw WireError.objectSizeMismatch }
+        if let modified {
+            let times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)),
+                timespec(tv_sec: Int(modified.timeIntervalSince1970), tv_nsec: 0)]
+            // A destination that cannot store dates must not fail the download.
+            _ = times.withUnsafeBufferPointer { futimens(file.fileDescriptor, $0.baseAddress) }
+        }
         try file.close()
     }
 
